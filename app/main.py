@@ -57,6 +57,7 @@ async def on_startup() -> None:
     await _ensure_notification_settings_columns()
     await _ensure_pipeline_run_file_columns()
     await _ensure_multidepartment_columns()
+    await _ensure_department_config_schedule_columns()
     await _ensure_document_filename_dept_unique()
     await _bootstrap_multidepartment_data()
     scheduler_interval = await _get_persisted_scheduler_interval_seconds()
@@ -164,6 +165,18 @@ async def _get_persisted_scheduler_interval_seconds() -> int | None:
         return None
 
 
+async def _ensure_department_config_schedule_columns() -> None:
+    async with engine.begin() as connection:
+        rows = (await connection.execute(text("PRAGMA table_info(department_configs)"))).fetchall()
+        if not rows:
+            return
+        existing_columns = {row[1] for row in rows}
+        if "last_scheduled_run_at" not in existing_columns:
+            await connection.execute(
+                text("ALTER TABLE department_configs ADD COLUMN last_scheduled_run_at DATETIME")
+            )
+
+
 async def _ensure_multidepartment_columns() -> None:
     async with engine.begin() as connection:
         for table, column, ddl in (
@@ -243,19 +256,20 @@ async def _bootstrap_multidepartment_data() -> None:
 
             dept = (await db.execute(select(Department).order_by(Department.created_at.asc()))).scalars().first()
             if not dept:
-                dept = Department(id=str(uuid.uuid4()), name="Default")
+                new_dept_id = str(uuid.uuid4())
+                dept = Department(id=new_dept_id, name="Default")
                 db.add(dept)
                 await db.flush()
                 db.add(
                     DepartmentConfig(
                         id=str(uuid.uuid4()),
-                        department_id=dept.id,
+                        department_id=new_dept_id,
                     )
                 )
                 db.add(
                     DepartmentCredentials(
                         id=str(uuid.uuid4()),
-                        department_id=dept.id,
+                        department_id=new_dept_id,
                         username="default_dept",
                         password_hash=hash_password("changeme"),
                     )
@@ -263,7 +277,7 @@ async def _bootstrap_multidepartment_data() -> None:
                 db.add(
                     NotificationSettings(
                         id=str(uuid.uuid4()),
-                        department_id=dept.id,
+                        department_id=new_dept_id,
                         eod_time="18:00",
                         enabled=False,
                         scheduler_interval_seconds=300,
@@ -272,34 +286,37 @@ async def _bootstrap_multidepartment_data() -> None:
                 await db.commit()
                 log.info(
                     "Created default department: id=%s — shared login username=default_dept password=changeme (change immediately).",
-                    dept.id,
+                    new_dept_id,
                 )
 
             dept = (await db.execute(select(Department).order_by(Department.created_at.asc()))).scalars().first()
             if not dept:
                 return
+            # Capture the id eagerly so subsequent commits (which expire attrs) don't
+            # trigger a lazy-load on the aiosqlite driver outside the greenlet context.
+            dept_id = dept.id
 
-            await db.execute(update(Document).where(Document.department_id.is_(None)).values(department_id=dept.id))
-            await db.execute(update(PipelineRun).where(PipelineRun.department_id.is_(None)).values(department_id=dept.id))
+            await db.execute(update(Document).where(Document.department_id.is_(None)).values(department_id=dept_id))
+            await db.execute(update(PipelineRun).where(PipelineRun.department_id.is_(None)).values(department_id=dept_id))
             await db.execute(
-                update(NotificationSettings).where(NotificationSettings.department_id.is_(None)).values(department_id=dept.id)
+                update(NotificationSettings).where(NotificationSettings.department_id.is_(None)).values(department_id=dept_id)
             )
 
             for eg in (await db.execute(select(EmailGroup))).scalars().all():
                 exists = (
                     await db.execute(
                         select(DepartmentEmailMember).where(
-                            DepartmentEmailMember.department_id == dept.id,
+                            DepartmentEmailMember.department_id == dept_id,
                             DepartmentEmailMember.email == eg.email,
                         )
                     )
                 ).scalars().first()
                 if not exists:
-                    db.add(DepartmentEmailMember(id=str(uuid.uuid4()), department_id=dept.id, email=eg.email))
+                    db.add(DepartmentEmailMember(id=str(uuid.uuid4()), department_id=dept_id, email=eg.email))
 
             ut = (await db.execute(select(UserToken).order_by(UserToken.updated_at.desc()))).scalars().first()
             dot = (
-                (await db.execute(select(DepartmentOAuthToken).where(DepartmentOAuthToken.department_id == dept.id)))
+                (await db.execute(select(DepartmentOAuthToken).where(DepartmentOAuthToken.department_id == dept_id)))
                 .scalars()
                 .first()
             )
@@ -307,7 +324,7 @@ async def _bootstrap_multidepartment_data() -> None:
                 db.add(
                     DepartmentOAuthToken(
                         id=str(uuid.uuid4()),
-                        department_id=dept.id,
+                        department_id=dept_id,
                         provider=ut.provider,
                         connected_email=ut.user_email,
                         tenant_id=ut.tenant_id,

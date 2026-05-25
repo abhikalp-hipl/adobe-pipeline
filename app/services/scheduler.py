@@ -63,6 +63,8 @@ GENERATED_ARTIFACT_SUFFIXES = (
 )
 
 _GLOBAL_STATUS_KEY = "__global__"
+# Max sleep before reloading intervals from DB (e.g. after dashboard settings change).
+SCHEDULE_RECHECK_CAP_SECONDS = 60
 
 
 def _empty_pipeline_status() -> dict[str, object]:
@@ -217,8 +219,8 @@ class Scheduler:
         self._thread.start()
         self._eod_thread.start()
         logger.info(
-            "Scheduler started: interval=%s seconds storage_provider=%s",
-            self.interval,
+            "Scheduler started: db_interval_driven=true recheck_cap=%ss storage_provider=%s",
+            SCHEDULE_RECHECK_CAP_SECONDS,
             self.storage_provider,
         )
 
@@ -238,8 +240,185 @@ class Scheduler:
     def update_interval(self, new_interval: int) -> None:
         self.interval = max(1, new_interval)
         logger.info("Scheduler interval updated: interval=%s seconds", self.interval)
-        # Wake the scheduler loop so the new interval takes effect immediately.
+        self.wake_scheduler()
+
+    def wake_scheduler(self) -> None:
+        """Interrupt scheduler sleep so DB interval / enable flags are reloaded."""
         self._wakeup_event.set()
+
+    @staticmethod
+    def _coerce_utc(dt: datetime | None) -> datetime | None:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+
+    @staticmethod
+    def _interval_seconds(raw: int | None) -> int:
+        return max(60, int(raw or 0) or 300)
+
+    @staticmethod
+    def _next_run_at_utc(last_run_at: datetime | None, interval_seconds: int) -> datetime:
+        interval = max(60, interval_seconds)
+        now = datetime.now(UTC)
+        if last_run_at is None:
+            return now
+        last = Scheduler._coerce_utc(last_run_at)
+        assert last is not None
+        return last + timedelta(seconds=interval)
+
+    async def _load_interval_map(self, department_ids: list[str]) -> dict[str, int]:
+        if not department_ids:
+            return {}
+        async with SessionLocal() as db:
+            settings_rows = (
+                await db.execute(
+                    select(NotificationSettings)
+                    .where(NotificationSettings.department_id.in_(department_ids))
+                    .order_by(NotificationSettings.created_at.desc())
+                )
+            ).scalars().all()
+        intervals: dict[str, int] = {}
+        for row in settings_rows:
+            dept_id = row.department_id
+            if dept_id and dept_id not in intervals:
+                intervals[dept_id] = self._interval_seconds(row.scheduler_interval_seconds)
+        return intervals
+
+    async def _load_scheduled_department_rows(self) -> list[tuple[str, int, datetime | None]]:
+        """(department_id, interval_seconds, last_scheduled_run_at) for enabled scheduled departments."""
+        async with SessionLocal() as db:
+            if self.storage_provider == "onedrive":
+                cfg_rows = (
+                    await db.execute(
+                        select(DepartmentConfig)
+                        .join(
+                            DepartmentOAuthToken,
+                            DepartmentOAuthToken.department_id == DepartmentConfig.department_id,
+                        )
+                        .where(DepartmentConfig.schedule_enabled.is_(True))
+                    )
+                ).scalars().all()
+            else:
+                cfg_rows = (
+                    await db.execute(select(DepartmentConfig).where(DepartmentConfig.schedule_enabled.is_(True)))
+                ).scalars().all()
+
+        if not cfg_rows:
+            return []
+
+        dept_ids = [cfg.department_id for cfg in cfg_rows]
+        interval_map = await self._load_interval_map(dept_ids)
+        rows: list[tuple[str, int, datetime | None]] = []
+        for cfg in cfg_rows:
+            interval_seconds = interval_map.get(cfg.department_id, 300)
+            rows.append((cfg.department_id, interval_seconds, cfg.last_scheduled_run_at))
+        return rows
+
+    async def _seconds_until_next_scheduled_run(self) -> float:
+        now = datetime.now(UTC)
+        rows = await self._load_scheduled_department_rows()
+        if not rows:
+            return float(SCHEDULE_RECHECK_CAP_SECONDS)
+
+        earliest_next: datetime | None = None
+        any_due = False
+        for _dept_id, interval_seconds, last_run_at in rows:
+            next_run = self._next_run_at_utc(last_run_at, interval_seconds)
+            if next_run <= now:
+                any_due = True
+            if earliest_next is None or next_run < earliest_next:
+                earliest_next = next_run
+
+        if any_due:
+            return 1.0
+        assert earliest_next is not None
+        sleep_seconds = (earliest_next - now).total_seconds()
+        return max(1.0, min(sleep_seconds, float(SCHEDULE_RECHECK_CAP_SECONDS)))
+
+    @staticmethod
+    def _department_interval_due(
+        *,
+        now: datetime,
+        last_run_at: datetime | None,
+        interval_seconds: int,
+    ) -> bool:
+        interval = max(60, interval_seconds)
+        if last_run_at is None:
+            return True
+        last = Scheduler._coerce_utc(last_run_at)
+        now_utc = now if now.tzinfo else now.replace(tzinfo=UTC)
+        assert last is not None
+        elapsed = (now_utc - last).total_seconds()
+        return elapsed >= interval
+
+    async def _mark_department_interval_run(self, department_id: str, ran_at: datetime) -> None:
+        async with SessionLocal() as db:
+            cfg = (
+                await db.execute(select(DepartmentConfig).where(DepartmentConfig.department_id == department_id))
+            ).scalars().first()
+            if not cfg:
+                return
+            cfg.last_scheduled_run_at = ran_at
+            db.add(cfg)
+            await db.commit()
+
+    async def _load_interval_scheduled_departments(self) -> list[tuple[str, int]]:
+        """Return (department_id, interval_seconds) for departments due now."""
+        now = datetime.now(UTC)
+        due: list[tuple[str, int]] = []
+        for department_id, interval_seconds, last_run_at in await self._load_scheduled_department_rows():
+            if self._department_interval_due(
+                now=now,
+                last_run_at=last_run_at,
+                interval_seconds=interval_seconds,
+            ):
+                due.append((department_id, interval_seconds))
+        return due
+
+    async def _run_scheduled_departments(self) -> None:
+        due_departments = await self._load_interval_scheduled_departments()
+        if not due_departments:
+            return
+
+        to_run: list[str] = []
+        for department_id, interval_seconds in due_departments:
+            if self.is_department_running(department_id):
+                logger.info(
+                    "Interval run deferred: department_id=%s already running (interval=%ss)",
+                    department_id,
+                    interval_seconds,
+                )
+                continue
+            to_run.append(department_id)
+
+        if not to_run:
+            return
+
+        claimed_at = datetime.now(UTC)
+        for department_id in to_run:
+            await self._mark_department_interval_run(department_id, claimed_at)
+
+        logger.info(
+            "Starting parallel scheduled runs: department_count=%d department_ids=%s",
+            len(to_run),
+            ",".join(to_run),
+        )
+        results = await asyncio.gather(
+            *[
+                self._run_pipeline_for_department(department_id=department_id, trigger="scheduled")
+                for department_id in to_run
+            ],
+            return_exceptions=True,
+        )
+        for department_id, result in zip(to_run, results, strict=True):
+            if isinstance(result, Exception):
+                logger.exception(
+                    "Scheduled pipeline run failed: department_id=%s",
+                    department_id,
+                    exc_info=result,
+                )
 
     async def run_once(self, *, department_id: str | None = None) -> None:
         if self.storage_provider == "onedrive":
@@ -260,27 +439,15 @@ class Scheduler:
                     self._mark_pipeline_started(department_id)
                     self._mark_pipeline_finished(department_id, success=True)
                     return
-                await self._run_pipeline_for_department(department_id=department_id)
+                await self._run_pipeline_for_department(department_id=department_id, trigger="manual")
                 return
 
-            async with SessionLocal() as db:
-                dept_ids = list((await db.execute(select(DepartmentOAuthToken.department_id))).scalars().all())
-            if not dept_ids:
-                logger.warning("No departments with Microsoft OAuth connected; scheduler run skipped.")
-                return
-            results = await asyncio.gather(
-                *[self._run_pipeline_for_department(department_id=dept_id) for dept_id in dept_ids],
-                return_exceptions=True,
-            )
-            for dept_id, result in zip(dept_ids, results, strict=True):
-                if isinstance(result, Exception):
-                    logger.exception(
-                        "Background scheduler department run failed: department_id=%s",
-                        dept_id,
-                        exc_info=result,
-                    )
+            await self._run_scheduled_departments()
             return
-        await self._run_pipeline_for_department(department_id=department_id)
+        if department_id:
+            await self._run_pipeline_for_department(department_id=department_id, trigger="manual")
+            return
+        await self._run_scheduled_departments()
 
     def schedule_department_run_now(self, department_id: str) -> bool:
         """Acquire the dept lock, mark running, and start the pipeline in the background."""
@@ -292,7 +459,13 @@ class Scheduler:
         )
         return True
 
-    async def _run_pipeline_for_department(self, department_id: str | None, *, lock_already_held: bool = False) -> bool:
+    async def _run_pipeline_for_department(
+        self,
+        department_id: str | None,
+        *,
+        lock_already_held: bool = False,
+        trigger: str = "manual",
+    ) -> bool:
         if not lock_already_held:
             if not self._try_acquire_department_run(department_id):
                 logger.info(
@@ -306,7 +479,12 @@ class Scheduler:
                 self._mark_pipeline_started(department_id)
             run_id = str(uuid.uuid4())
             started_at = datetime.now(UTC)
-            logger.info("Manual scheduler run started: run_id=%s department_id=%s", run_id, department_id or "n/a")
+            logger.info(
+                "%s scheduler run started: run_id=%s department_id=%s",
+                trigger.capitalize(),
+                run_id,
+                department_id or "n/a",
+            )
             run_db_id = await self._create_pipeline_run(run_id=run_id, start_time=started_at, department_id=department_id)
 
             files_summary: list[dict[str, object]] = []
@@ -366,7 +544,9 @@ class Scheduler:
                         logger.info("Skipping email notification (no configured recipients): run_id=%s", run_id)
                     else:
                         dept_label = department_name
-                        if failure_count == 0:
+                        if total_files == 0:
+                            subject = f"{dept_label} ℹ️ Scheduled Run | No Files To Process"
+                        elif failure_count == 0:
                             subject = f"{dept_label} ✅ Pipeline Completed | {total_files} Files"
                         else:
                             subject = f"{dept_label} ❌ Pipeline Completed with Errors | {failure_count} Failed"
@@ -374,9 +554,10 @@ class Scheduler:
                         for recipient in recipient_emails:
                             await send_email(to_email=recipient, subject=subject, html_content=html_content)
                         logger.info(
-                            "Pipeline summary email sent: run_id=%s recipients=%s",
+                            "Pipeline summary email sent: run_id=%s recipients=%s total_files=%s",
                             run_id,
                             ",".join(recipient_emails),
+                            total_files,
                         )
                 except EmailServiceError:
                     logger.exception("Email notification failed: run_id=%s", run_id)
@@ -384,7 +565,7 @@ class Scheduler:
                     logger.exception("Unexpected error while sending email: run_id=%s", run_id)
 
                 self._mark_pipeline_finished(department_id, success=not run_failed)
-                logger.info("Manual scheduler run finished: run_id=%s duration=%s", run_id, duration)
+                logger.info("%s scheduler run finished: run_id=%s duration=%s", trigger.capitalize(), run_id, duration)
 
             return run_failed
         finally:
@@ -392,20 +573,23 @@ class Scheduler:
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
-            signaled = self._wakeup_event.wait(self.interval)
+            try:
+                sleep_seconds = asyncio.run(self._seconds_until_next_scheduled_run())
+            except Exception:
+                logger.exception("Failed to compute next scheduled run from DB intervals")
+                sleep_seconds = float(SCHEDULE_RECHECK_CAP_SECONDS)
+
+            signaled = self._wakeup_event.wait(sleep_seconds)
             if self._stop_event.is_set():
                 break
             if signaled:
-                # Wakeups are used to apply scheduler config changes immediately,
-                # not to force an immediate processing run.
                 self._wakeup_event.clear()
                 continue
-            logger.info("Scheduler polling cycle started")
+
             try:
                 asyncio.run(self.run_once())
             except Exception:
-                logger.exception("Scheduler polling cycle failed")
-            logger.info("Scheduler polling cycle ended")
+                logger.exception("Scheduled pipeline cycle failed")
 
     def _run_eod_loop(self) -> None:
         while not self._stop_event.is_set():

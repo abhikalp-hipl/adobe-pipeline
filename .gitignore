@@ -44,3 +44,5 @@ storage/output/
 storage/remediated/
 storage/reports/
 
+.db-shm
+.db-wal

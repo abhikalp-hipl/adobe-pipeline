@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from app.db.database import get_db
 from app.db.models import Department, DepartmentConfig, DepartmentEmailMember, DepartmentOAuthToken, NotificationSettings
 from app.services.auth.app_auth import CurrentUser, require_dept_user
+from app.services.auth.microsoft_auth import MicrosoftAuthError, MicrosoftAuthService
 
 router = APIRouter(prefix="/departments", tags=["departments"])
 logger = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ class DepartmentMeUpdateRequest(BaseModel):
 class DepartmentMicrosoftStatusResponse(BaseModel):
     connected: bool
     connected_email: str | None = None
+    reason: str | None = None
 
 
 @router.get("/me/microsoft-status", response_model=DepartmentMicrosoftStatusResponse)
@@ -62,10 +64,22 @@ async def get_my_microsoft_status(
         .first()
     )
     if not tok:
-        return DepartmentMicrosoftStatusResponse(connected=False, connected_email=None)
+        return DepartmentMicrosoftStatusResponse(connected=False, connected_email=None, reason="missing")
+    try:
+        await MicrosoftAuthService().get_valid_token_for_dept(db, user.department_id)
+    except MicrosoftAuthError as exc:
+        logger.info(
+            "Microsoft token unusable for department %s: %s", user.department_id, exc
+        )
+        return DepartmentMicrosoftStatusResponse(
+            connected=False,
+            connected_email=tok.connected_email or None,
+            reason="expired",
+        )
     return DepartmentMicrosoftStatusResponse(
         connected=True,
         connected_email=tok.connected_email or None,
+        reason=None,
     )
 
 

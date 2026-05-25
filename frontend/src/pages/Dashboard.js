@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Calendar,
@@ -18,6 +18,7 @@ import FileTable from "../components/FileTable";
 import DailyReportModal from "../components/DailyReportModal";
 import EmailModal from "../components/EmailModal";
 import DepartmentSettingsPanel from "../components/DepartmentSettingsPanel";
+import MicrosoftReconnectGate from "../components/MicrosoftReconnectGate";
 import Modal from "../components/Modal";
 import Navbar from "../components/Navbar";
 import Sidebar from "../components/Sidebar";
@@ -51,6 +52,7 @@ import {
   clearDashboardSessionCache,
   getDepartmentMe,
   getDepartmentMicrosoftStatus,
+  MICROSOFT_CONNECTION_LOST_EVENT,
 } from "../services/api";
 
 const FOLDERS = [
@@ -340,7 +342,6 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   const [isOpeningFile, setIsOpeningFile] = useState(false);
   const [error, setError] = useState("");
   const [departmentName, setDepartmentName] = useState("");
-  const [microsoftStatus, setMicrosoftStatus] = useState(null);
   const [isViewerOpen, setIsViewerOpen] = useState(false);
   const [docPreviewUrl, setDocPreviewUrl] = useState("");
   const [pdfBlobUrl, setPdfBlobUrl] = useState("");
@@ -349,6 +350,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   const [value, setValue] = useState(5);
   const [unit, setUnit] = useState("minutes");
   const [isCustom, setIsCustom] = useState(false);
+  const [pipelineScheduleEnabled, setPipelineScheduleEnabled] = useState(true);
   const [isSavingSchedule, setIsSavingSchedule] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
@@ -577,15 +579,13 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     let cancelled = false;
     const loadDepartmentContext = async () => {
       try {
-        const [dept, status] = await Promise.all([getDepartmentMe(), getDepartmentMicrosoftStatus()]);
+        const dept = await getDepartmentMe();
         if (!cancelled) {
           setDepartmentName(dept?.name || "");
-          setMicrosoftStatus(status);
         }
       } catch {
         if (!cancelled) {
           setDepartmentName("");
-          setMicrosoftStatus({ connected: false, connected_email: null });
         }
       }
     };
@@ -835,38 +835,42 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     const syncScheduleFromBackend = async () => {
       try {
         const scheduler = await getScheduler();
+        if (cancelled) {
+          return;
+        }
         const intervalSeconds = Number(scheduler?.interval);
-        if (cancelled || Number.isNaN(intervalSeconds) || !Number.isFinite(intervalSeconds) || intervalSeconds <= 0) {
-          return;
-        }
-
-        // Convert backend interval -> UI state
-        if (intervalSeconds % 60 === 0) {
-          const minutes = intervalSeconds / 60;
-          if (intervalSeconds % 3600 === 0 && minutes / 60 >= 1 && Number.isInteger(minutes / 60)) {
-            const hours = minutes / 60;
-            if (intervalOptions.includes(hours)) {
-              setValue(hours);
-              setUnit("hours");
+        if (!Number.isNaN(intervalSeconds) && Number.isFinite(intervalSeconds) && intervalSeconds > 0) {
+          if (intervalSeconds % 60 === 0) {
+            const minutes = intervalSeconds / 60;
+            if (intervalSeconds % 3600 === 0 && minutes / 60 >= 1 && Number.isInteger(minutes / 60)) {
+              const hours = minutes / 60;
+              if (intervalOptions.includes(hours)) {
+                setValue(hours);
+                setUnit("hours");
+                setIsCustom(false);
+              } else {
+                setValue(hours);
+                setUnit("hours");
+                setIsCustom(true);
+              }
+            } else if (intervalOptions.includes(minutes)) {
+              setValue(minutes);
+              setUnit("minutes");
               setIsCustom(false);
-              return;
+            } else {
+              setValue(minutes);
+              setUnit("minutes");
+              setIsCustom(true);
             }
+          } else {
+            setValue(intervalSeconds);
+            setUnit("seconds");
+            setIsCustom(true);
           }
-          if (intervalOptions.includes(minutes)) {
-            setValue(minutes);
-            setUnit("minutes");
-            setIsCustom(false);
-            return;
-          }
-          setValue(minutes);
-          setUnit("minutes");
-          setIsCustom(true);
-          return;
         }
-
-        setValue(intervalSeconds);
-        setUnit("seconds");
-        setIsCustom(true);
+        if (typeof scheduler?.schedule_enabled === "boolean") {
+          setPipelineScheduleEnabled(scheduler.schedule_enabled);
+        }
       } catch {
         // ignore scheduler fetch errors
       }
@@ -1009,8 +1013,10 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     }
     setIsSavingSchedule(true);
     try {
-      await updateScheduler(intervalSeconds);
-      // Re-sync from backend after save to ensure persistence.
+      await updateScheduler({
+        interval: intervalSeconds,
+        schedule_enabled: pipelineScheduleEnabled,
+      });
       try {
         const scheduler = await getScheduler();
         const savedSeconds = Number(scheduler?.interval);
@@ -1032,6 +1038,9 @@ function Dashboard({ initialActivePage = "dashboard" }) {
             setUnit("seconds");
             setIsCustom(true);
           }
+        }
+        if (typeof scheduler?.schedule_enabled === "boolean") {
+          setPipelineScheduleEnabled(scheduler.schedule_enabled);
         }
       } catch {
         // ignore refetch errors
@@ -1514,16 +1523,6 @@ function Dashboard({ initialActivePage = "dashboard" }) {
         />
 
         <div className="px-6 pb-6 pt-4">
-        {microsoftStatus?.connected === false && (
-          <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-            <p className="font-medium">OneDrive folders unavailable</p>
-            <p className="mt-1 text-amber-800">
-              Microsoft OneDrive is not connected for this department. Ask your administrator to open the Admin
-              panel, use Connect on this department&apos;s row, then refresh this page.
-            </p>
-          </div>
-        )}
-
         {activePage === "dashboard" && (
           <FileTable
             isLoadingDashboardFiles={isLoadingDashboardFiles}
@@ -1867,28 +1866,26 @@ function Dashboard({ initialActivePage = "dashboard" }) {
                 </select>
               </div>
             ) : (
-              <>
-                <div className="flex items-center gap-2">
-                  <span className="text-sm text-slate-700">Every</span>
-                  <input
-                    type="number"
-                    value={value}
-                    min={1}
-                    onChange={(event) => setValue(Number(event.target.value))}
-                    placeholder="Enter value"
-                    className="border p-2 rounded w-full"
-                  />
-                  <select
-                    value={unit}
-                    onChange={(event) => setUnit(event.target.value)}
-                    className="border p-2 rounded"
-                  >
-                    <option value="seconds">seconds</option>
-                    <option value="minutes">minutes</option>
-                    <option value="hours">hours</option>
-                  </select>
-                </div>
-              </>
+              <div className="flex items-center gap-2">
+                <span className="text-sm text-slate-700">Every</span>
+                <input
+                  type="number"
+                  value={value}
+                  min={1}
+                  onChange={(event) => setValue(Number(event.target.value))}
+                  placeholder="Enter value"
+                  className="border p-2 rounded w-full"
+                />
+                <select
+                  value={unit}
+                  onChange={(event) => setUnit(event.target.value)}
+                  className="border p-2 rounded"
+                >
+                  <option value="seconds">seconds</option>
+                  <option value="minutes">minutes</option>
+                  <option value="hours">hours</option>
+                </select>
+              </div>
             )}
 
             {!isCustom && (
@@ -1897,8 +1894,19 @@ function Dashboard({ initialActivePage = "dashboard" }) {
               </button>
             )}
 
+            <label className="flex items-center gap-2 mt-4 text-sm text-slate-700">
+              <input
+                type="checkbox"
+                checked={pipelineScheduleEnabled}
+                onChange={(event) => setPipelineScheduleEnabled(event.target.checked)}
+              />
+              Enable automatic runs
+            </label>
+
             <p className="text-sm text-gray-500 mt-2">
-              Will run every {value} {unit}
+              {pipelineScheduleEnabled
+                ? `Will run every ${value} ${unit}.`
+                : "Automatic runs are disabled. Use Run now to process files manually."}
             </p>
 
             <div className="flex justify-end gap-2 mt-4">
@@ -2380,4 +2388,83 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   );
 }
 
-export default Dashboard;
+const MS_STATUS_RECHECK_INTERVAL_MS = 60 * 1000;
+
+function DashboardWithMicrosoftGate(props) {
+  const [microsoftStatus, setMicrosoftStatus] = useState(null);
+  const [statusError, setStatusError] = useState(false);
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const status = await getDepartmentMicrosoftStatus();
+      setMicrosoftStatus(status);
+      setStatusError(false);
+      return status;
+    } catch {
+      setStatusError(true);
+      setMicrosoftStatus({ connected: false, connected_email: null, reason: "expired" });
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const status = await loadStatus();
+      if (cancelled) return;
+      // Silence the linter; loadStatus already updates state.
+      void status;
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadStatus]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handler = () => {
+      loadStatus();
+    };
+    window.addEventListener(MICROSOFT_CONNECTION_LOST_EVENT, handler);
+    return () => window.removeEventListener(MICROSOFT_CONNECTION_LOST_EVENT, handler);
+  }, [loadStatus]);
+
+  useEffect(() => {
+    if (!microsoftStatus?.connected) return undefined;
+    const id = window.setInterval(() => {
+      loadStatus();
+    }, MS_STATUS_RECHECK_INTERVAL_MS);
+    return () => window.clearInterval(id);
+  }, [microsoftStatus?.connected, loadStatus]);
+
+  const handleLogout = useCallback(() => {
+    clearDashboardSessionCache();
+    setAppJwt(null);
+    window.location.href = "/login";
+  }, []);
+
+  if (microsoftStatus === null) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-950">
+        <div className="text-slate-300 text-sm">Loading…</div>
+      </div>
+    );
+  }
+
+  if (!microsoftStatus.connected) {
+    return (
+      <MicrosoftReconnectGate
+        reason={microsoftStatus.reason || (statusError ? "expired" : "missing")}
+        connectedEmail={microsoftStatus.connected_email}
+        onReconnected={async () => {
+          await loadStatus();
+        }}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  return <Dashboard {...props} />;
+}
+
+export default DashboardWithMicrosoftGate;

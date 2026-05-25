@@ -78,6 +78,7 @@ class DepartmentConfig(Base):
     department_id: Mapped[str] = mapped_column(String(36), ForeignKey("departments.id"), nullable=False)
     schedule_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     schedule_time: Mapped[str] = mapped_column(String(5), nullable=False, default="09:00")
+    last_scheduled_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     intake_folder: Mapped[str] = mapped_column(String(512), nullable=False, default="AdobePipeline/intake")
     processed_folder: Mapped[str] = mapped_column(String(512), nullable=False, default="AdobePipeline/processed")
     output_success_folder: Mapped[str] = mapped_column(

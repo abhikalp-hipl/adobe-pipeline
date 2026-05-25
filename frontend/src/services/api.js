@@ -6,6 +6,7 @@ export const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:8000"
 
 const api = axios.create({
   baseURL: API_BASE,
+  withCredentials: true,
 });
 
 api.interceptors.request.use((config) => {
@@ -15,6 +16,38 @@ api.interceptors.request.use((config) => {
   }
   return config;
 });
+
+export const MICROSOFT_CONNECTION_LOST_EVENT = "microsoft-connection-lost";
+
+const MS_DEPENDENT_PATH_PATTERNS = [
+  /\/files(\?|$)/,
+  /\/file-content(\?|$)/,
+  /\/file-preview-pdf(\?|$)/,
+  /\/runs(\/|\?|$)/,
+  /\/scheduler(\/|\?|$)/,
+  /\/accessibility-detail(\/|\?|$)/,
+];
+
+const isMicrosoftDependentRequest = (url) => {
+  if (!url || typeof url !== "string") return false;
+  return MS_DEPENDENT_PATH_PATTERNS.some((re) => re.test(url));
+};
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const url = error?.config?.url || "";
+    const detail = error?.response?.data?.detail || error?.response?.data?.message || "";
+    const looksLikeMsFailure =
+      status === 401 || status === 502 ||
+      (typeof detail === "string" && /microsoft|onedrive|graph|token/i.test(detail));
+    if (looksLikeMsFailure && isMicrosoftDependentRequest(url) && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(MICROSOFT_CONNECTION_LOST_EVENT));
+    }
+    return Promise.reject(error);
+  }
+);
 
 export const setAppJwt = (token) => {
   if (token) localStorage.setItem(TOKEN_KEY, token);
@@ -83,8 +116,8 @@ export const getScheduler = async () => {
   return response.data;
 };
 
-export const updateScheduler = async (interval) => {
-  const response = await api.post("/scheduler/interval", { interval });
+export const updateScheduler = async ({ interval, schedule_enabled = true }) => {
+  const response = await api.post("/scheduler/interval", { interval, schedule_enabled });
   return response.data;
 };
 
@@ -275,3 +308,8 @@ export const updateDepartmentMe = async (body) => {
 
 export const getMicrosoftDeptLoginUrl = (departmentId) =>
   `${API_BASE}/auth/dept/${encodeURIComponent(departmentId)}/login`;
+
+export const startMicrosoftLoginForMe = async () => {
+  const response = await api.get("/auth/me/microsoft/login");
+  return response.data;
+};
