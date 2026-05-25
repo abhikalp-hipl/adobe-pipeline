@@ -26,6 +26,7 @@ import SuccessToast from "../components/SuccessToast";
 import {
   addEmailGroup,
   deleteEmailGroup,
+  extractApiErrorMessage,
   getFileContent,
   getFileContentArrayBuffer,
   downloadAuthenticatedFile,
@@ -95,14 +96,13 @@ const scopedCacheKey = (baseKey) => dashboardScopedCacheKey(baseKey);
 
 function fileFetchErrorMessage(err) {
   const status = err?.response?.status;
-  const detail = err?.response?.data?.detail;
   if (status === 401) {
-    return (
-      detail ||
+    return extractApiErrorMessage(
+      err,
       "Microsoft OneDrive is not connected for this department. Ask your administrator to connect Microsoft in the Admin panel, then refresh."
     );
   }
-  return detail || "Failed to fetch files from OneDrive.";
+  return extractApiErrorMessage(err, "Failed to fetch files from OneDrive.");
 }
 
 function readSessionCache(key, maxAgeMs, fallback) {
@@ -912,7 +912,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
           const buffer = await getFileContentArrayBuffer(file.id);
           setXlsxContent(buffer);
         } catch (requestError) {
-          setError(requestError?.response?.data?.detail || "Failed to load XLSX file.");
+          setError(extractApiErrorMessage(requestError, "Failed to load XLSX file."));
         } finally {
           setIsLoadingContent(false);
           setIsOpeningFile(false);
@@ -926,7 +926,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
           const blobUrl = await fetchAuthenticatedPreviewPdfBlobUrl(file.id);
           setDocPreviewUrl(blobUrl);
         } catch (requestError) {
-          setError(requestError?.response?.data?.detail || "Failed to load document preview.");
+          setError(extractApiErrorMessage(requestError, "Failed to load document preview."));
         } finally {
           setIsLoadingContent(false);
           setIsOpeningFile(false);
@@ -940,7 +940,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
           const blobUrl = await fetchAuthenticatedFileBlobUrl(file.id);
           setPdfBlobUrl(blobUrl);
         } catch (requestError) {
-          setError(requestError?.response?.data?.detail || "Failed to load PDF file.");
+          setError(extractApiErrorMessage(requestError, "Failed to load PDF file."));
         } finally {
           setIsLoadingContent(false);
           setIsOpeningFile(false);
@@ -958,7 +958,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
       const content = await getFileContent(file.id);
       setFileContent(content);
     } catch (requestError) {
-      setError(requestError?.response?.data?.detail || "Failed to load file content.");
+      setError(extractApiErrorMessage(requestError, "Failed to load file content."));
     } finally {
       setIsLoadingContent(false);
       setIsOpeningFile(false);
@@ -999,7 +999,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
       await runNow();
       hasSeenPipelineRunningRef.current = true;
     } catch (requestError) {
-      setError(requestError?.response?.data?.detail || "Failed to start processing.");
+      setError(extractApiErrorMessage(requestError, "Failed to start processing."));
       isRunNowPendingRef.current = false;
       hasSeenPipelineRunningRef.current = false;
       setIsRunNowPending(false);
@@ -1047,7 +1047,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
       }
       setShowModal(false);
     } catch (requestError) {
-      setError(requestError?.response?.data?.detail || "Failed to update schedule.");
+      setError(extractApiErrorMessage(requestError, "Failed to update schedule."));
     } finally {
       setIsSavingSchedule(false);
     }
@@ -1094,7 +1094,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
       setEmailInput("");
       setEmailToast(`Added ${createdRows.length} recipient${createdRows.length > 1 ? "s" : ""}.`);
     } catch (requestError) {
-      setError(requestError?.response?.data?.detail || "Failed to add email.");
+      setError(extractApiErrorMessage(requestError, "Failed to add email."));
     } finally {
       setIsSavingEmail(false);
     }
@@ -1107,7 +1107,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
       setEmails((prev) => prev.filter((item) => item.id !== id));
       setEmailToast("Recipient removed.");
     } catch (requestError) {
-      setError(requestError?.response?.data?.detail || "Failed to remove email.");
+      setError(extractApiErrorMessage(requestError, "Failed to remove email."));
     } finally {
       setDeletingEmailId("");
     }
@@ -1122,10 +1122,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     try {
       await downloadAuthenticatedFile(fileId, fileName || "download");
     } catch (requestError) {
-      const detail = requestError?.response?.data?.detail;
-      setError(
-        typeof detail === "string" ? detail : requestError?.message || "Failed to download file."
-      );
+      setError(extractApiErrorMessage(requestError, "Failed to download file."));
     } finally {
       setDownloadingFileId(null);
     }
@@ -1139,10 +1136,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     try {
       await openAuthenticatedFileInNewTab(fileId);
     } catch (requestError) {
-      const detail = requestError?.response?.data?.detail;
-      setError(
-        typeof detail === "string" ? detail : requestError?.message || "Failed to open file."
-      );
+      setError(extractApiErrorMessage(requestError, "Failed to open file."));
     }
   }, []);
 
@@ -1302,7 +1296,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
       setEmailToast("Notification settings saved.");
       return true;
     } catch (requestError) {
-      setError(requestError?.response?.data?.detail || "Failed to save settings.");
+      setError(extractApiErrorMessage(requestError, "Failed to save settings."));
       return false;
     } finally {
       setIsSavingSettings(false);

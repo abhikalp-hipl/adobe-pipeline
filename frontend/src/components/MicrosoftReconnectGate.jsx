@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, LogOut, Plug, RefreshCw } from "lucide-react";
 
-import { getDepartmentMicrosoftStatus, startMicrosoftLoginForMe } from "../services/api";
+import {
+  extractApiErrorMessage,
+  getDepartmentMicrosoftStatus,
+  startMicrosoftLoginForMe,
+} from "../services/api";
 
 const POPUP_FEATURES = "width=520,height=700,menubar=no,toolbar=no,scrollbars=yes,resizable=yes";
 
@@ -83,7 +87,7 @@ export default function MicrosoftReconnectGate({
         await recheckStatus();
       }, 1500);
     } catch (err) {
-      setError(err?.response?.data?.detail || err?.message || "Could not start Microsoft sign-in.");
+      setError(extractApiErrorMessage(err, "Could not start Microsoft sign-in."));
     } finally {
       setBusy(false);
     }

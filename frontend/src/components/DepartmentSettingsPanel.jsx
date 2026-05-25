@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Mail, XCircle } from "lucide-react";
 import ScheduleIntervalPicker from "./ScheduleIntervalPicker";
-import { getDepartmentMe, updateDepartmentMe } from "../services/api";
+import { extractApiErrorMessage, getDepartmentMe, updateDepartmentMe } from "../services/api";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -74,7 +74,7 @@ export default function DepartmentSettingsPanel() {
       setEmailInput("");
       setEmailError("");
     } catch (e) {
-      setError(e?.response?.data?.detail || "Failed to load settings.");
+      setError(extractApiErrorMessage(e, "Failed to load settings."));
       setData(null);
     } finally {
       setLoading(false);
@@ -124,7 +124,7 @@ export default function DepartmentSettingsPanel() {
       setData(saved);
       setDistributionEmails([...(saved.distribution_emails || [])].sort());
     } catch (err) {
-      setError(err?.response?.data?.detail || "Save failed.");
+      setError(extractApiErrorMessage(err, "Save failed."));
     } finally {
       setSaving(false);
     }

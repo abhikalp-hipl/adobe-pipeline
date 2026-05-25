@@ -1,8 +1,9 @@
-﻿import React, { useCallback, useEffect, useRef, useState } from "react";
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Mail, Pencil, Plug, Trash2, XCircle } from "lucide-react";
 import {
   createAdminDepartment,
   deleteAdminDepartment,
+  extractApiErrorMessage,
   getAdminDepartment,
   getAdminDepartments,
   getMicrosoftDeptLoginUrl,
@@ -37,6 +38,72 @@ const defaultCreateForm = () => ({
 });
 
 const emailLooksValid = (s) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(s || "").trim());
+
+const DEPT_LIMITS = Object.freeze({
+  NAME_MAX: 256,
+  USERNAME_MIN: 2,
+  USERNAME_MAX: 128,
+  PASSWORD_MIN: 6,
+  PASSWORD_MAX: 256,
+  FOLDER_MAX: 512,
+});
+
+const FOLDER_FIELDS = [
+  { key: "intake_folder", label: "Intake folder" },
+  { key: "processed_folder", label: "Processed folder" },
+  { key: "output_success_folder", label: "Output success" },
+  { key: "output_failure_folder", label: "Output failure" },
+];
+
+function validateDepartmentForm(form, { passwordOptional }) {
+  const errors = {};
+
+  const name = (form.name || "").trim();
+  if (!name) errors.name = "Name is required.";
+  else if (name.length > DEPT_LIMITS.NAME_MAX)
+    errors.name = `Name must be at most ${DEPT_LIMITS.NAME_MAX} characters.`;
+
+  const username = (form.username || "").trim();
+  if (username.length < DEPT_LIMITS.USERNAME_MIN)
+    errors.username = `Username must be at least ${DEPT_LIMITS.USERNAME_MIN} characters.`;
+  else if (username.length > DEPT_LIMITS.USERNAME_MAX)
+    errors.username = `Username must be at most ${DEPT_LIMITS.USERNAME_MAX} characters.`;
+
+  const password = form.password || "";
+  if (passwordOptional) {
+    if (password && password.length < DEPT_LIMITS.PASSWORD_MIN)
+      errors.password = `Password must be at least ${DEPT_LIMITS.PASSWORD_MIN} characters.`;
+    else if (password.length > DEPT_LIMITS.PASSWORD_MAX)
+      errors.password = `Password must be at most ${DEPT_LIMITS.PASSWORD_MAX} characters.`;
+  } else if (password.length < DEPT_LIMITS.PASSWORD_MIN) {
+    errors.password = `Password must be at least ${DEPT_LIMITS.PASSWORD_MIN} characters.`;
+  } else if (password.length > DEPT_LIMITS.PASSWORD_MAX) {
+    errors.password = `Password must be at most ${DEPT_LIMITS.PASSWORD_MAX} characters.`;
+  }
+
+  FOLDER_FIELDS.forEach(({ key }) => {
+    const v = (form.config?.[key] || "").trim();
+    if (!v) errors[key] = "Folder path is required.";
+    else if (v.length > DEPT_LIMITS.FOLDER_MAX)
+      errors[key] = `Must be at most ${DEPT_LIMITS.FOLDER_MAX} characters.`;
+  });
+
+  if (form.adminEmail && !form.distributionEmails.includes(form.adminEmail)) {
+    errors.adminEmail = "Department admin must be one of the distribution emails.";
+  }
+
+  return errors;
+}
+
+const inputClass = (hasError) =>
+  `w-full border rounded px-3 py-2 ${
+    hasError ? "border-red-400 focus:outline-none focus:ring-1 focus:ring-red-400" : ""
+  }`;
+
+function FieldError({ children }) {
+  if (!children) return null;
+  return <p className="mt-1 text-xs text-red-600">{children}</p>;
+}
 
 function DistributionEmailsField({ emails, emailDraft, setEmailDraft, onAdd, onRemove, error, setError }) {
   return (
@@ -102,7 +169,9 @@ function AdminSelectField({ value, onChange, distributionEmails }) {
   );
 }
 
-function DepartmentFormFields({ form, setForm, distError, setDistError, passwordOptional }) {
+function DepartmentFormFields({ form, setForm, distError, setDistError, passwordOptional, errors }) {
+  const fieldErrors = errors || {};
+
   const addEmail = () => {
     const raw = form.emailDraft.trim().toLowerCase();
     setDistError("");
@@ -132,23 +201,49 @@ function DepartmentFormFields({ form, setForm, distError, setDistError, password
     <div className="space-y-3 text-sm">
       <div>
         <label className="block text-xs text-slate-500 mb-1">Name</label>
-        <input className="w-full border rounded px-3 py-2" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
+        <input
+          className={inputClass(Boolean(fieldErrors.name))}
+          value={form.name}
+          onChange={(e) => setForm({ ...form, name: e.target.value })}
+          aria-invalid={Boolean(fieldErrors.name)}
+          required
+        />
+        <FieldError>{fieldErrors.name}</FieldError>
       </div>
       <div>
         <label className="block text-xs text-slate-500 mb-1">Shared login username</label>
-        <input className="w-full border rounded px-3 py-2" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} required />
+        <input
+          className={inputClass(Boolean(fieldErrors.username))}
+          value={form.username}
+          onChange={(e) => setForm({ ...form, username: e.target.value })}
+          aria-invalid={Boolean(fieldErrors.username)}
+          required
+          minLength={DEPT_LIMITS.USERNAME_MIN}
+          maxLength={DEPT_LIMITS.USERNAME_MAX}
+        />
+        <FieldError>{fieldErrors.username}</FieldError>
       </div>
       <div>
-        <label className="block text-xs text-slate-500 mb-1">{passwordOptional ? "New password (leave blank to keep current)" : "Shared login password"}</label>
+        <label className="block text-xs text-slate-500 mb-1">
+          {passwordOptional ? "New password (leave blank to keep current)" : "Shared login password"}
+        </label>
         <input
           type="password"
-          className="w-full border rounded px-3 py-2"
+          className={inputClass(Boolean(fieldErrors.password))}
           value={form.password}
           onChange={(e) => setForm({ ...form, password: e.target.value })}
+          aria-invalid={Boolean(fieldErrors.password)}
           required={!passwordOptional}
-          minLength={passwordOptional ? undefined : 6}
+          minLength={passwordOptional ? undefined : DEPT_LIMITS.PASSWORD_MIN}
+          maxLength={DEPT_LIMITS.PASSWORD_MAX}
           autoComplete="new-password"
         />
+        <FieldError>
+          {fieldErrors.password ||
+            (passwordOptional
+              ? `Leave blank to keep current. Minimum ${DEPT_LIMITS.PASSWORD_MIN} characters if changing.`
+              : `Minimum ${DEPT_LIMITS.PASSWORD_MIN} characters.`)}
+        </FieldError>
       </div>
       <DistributionEmailsField
         emails={form.distributionEmails}
@@ -159,40 +254,33 @@ function DepartmentFormFields({ form, setForm, distError, setDistError, password
         error={distError}
         setError={setDistError}
       />
-      <AdminSelectField value={form.adminEmail} onChange={(v) => setForm({ ...form, adminEmail: v })} distributionEmails={form.distributionEmails} />
+      <div>
+        <AdminSelectField
+          value={form.adminEmail}
+          onChange={(v) => setForm({ ...form, adminEmail: v })}
+          distributionEmails={form.distributionEmails}
+        />
+        <FieldError>{fieldErrors.adminEmail}</FieldError>
+      </div>
       <ScheduleIntervalPicker
         idPrefix="admin-dept"
         valueSeconds={form.config.scheduler_interval_seconds}
         onChangeSeconds={(s) => setForm({ ...form, config: { ...form.config, scheduler_interval_seconds: s } })}
       />
-      <div>
-        <label className="block text-xs text-slate-500 mb-1">Intake folder</label>
-        <input className="w-full border rounded px-3 py-2" value={form.config.intake_folder} onChange={(e) => setForm({ ...form, config: { ...form.config, intake_folder: e.target.value } })} />
-      </div>
-      <div>
-        <label className="block text-xs text-slate-500 mb-1">Processed folder</label>
-        <input
-          className="w-full border rounded px-3 py-2"
-          value={form.config.processed_folder}
-          onChange={(e) => setForm({ ...form, config: { ...form.config, processed_folder: e.target.value } })}
-        />
-      </div>
-      <div>
-        <label className="block text-xs text-slate-500 mb-1">Output success</label>
-        <input
-          className="w-full border rounded px-3 py-2"
-          value={form.config.output_success_folder}
-          onChange={(e) => setForm({ ...form, config: { ...form.config, output_success_folder: e.target.value } })}
-        />
-      </div>
-      <div>
-        <label className="block text-xs text-slate-500 mb-1">Output failure</label>
-        <input
-          className="w-full border rounded px-3 py-2"
-          value={form.config.output_failure_folder}
-          onChange={(e) => setForm({ ...form, config: { ...form.config, output_failure_folder: e.target.value } })}
-        />
-      </div>
+      {FOLDER_FIELDS.map(({ key, label }) => (
+        <div key={key}>
+          <label className="block text-xs text-slate-500 mb-1">{label}</label>
+          <input
+            className={inputClass(Boolean(fieldErrors[key]))}
+            value={form.config[key]}
+            onChange={(e) => setForm({ ...form, config: { ...form.config, [key]: e.target.value } })}
+            aria-invalid={Boolean(fieldErrors[key])}
+            maxLength={DEPT_LIMITS.FOLDER_MAX}
+            required
+          />
+          <FieldError>{fieldErrors[key]}</FieldError>
+        </div>
+      ))}
     </div>
   );
 }
@@ -204,11 +292,15 @@ export default function AdminPanel() {
   const [showCreate, setShowCreate] = useState(false);
   const [createForm, setCreateForm] = useState(defaultCreateForm);
   const [createDistError, setCreateDistError] = useState("");
+  const [createFormError, setCreateFormError] = useState("");
+  const [createSubmitting, setCreateSubmitting] = useState(false);
   const [expanded, setExpanded] = useState({});
   const [editingId, setEditingId] = useState(null);
   const [editForm, setEditForm] = useState(null);
   const [editDistError, setEditDistError] = useState("");
   const [editLoading, setEditLoading] = useState(false);
+  const [editFormError, setEditFormError] = useState("");
+  const [editSubmitting, setEditSubmitting] = useState(false);
   const hasLoadedOnceRef = useRef(false);
 
   const load = useCallback(async () => {
@@ -221,7 +313,7 @@ export default function AdminPanel() {
       setRows(Array.isArray(data) ? data : []);
       hasLoadedOnceRef.current = true;
     } catch (e) {
-      setError(e?.response?.data?.detail || "Failed to load departments.");
+      setError(extractApiErrorMessage(e, "Failed to load departments."));
     } finally {
       setLoading(false);
     }
@@ -274,13 +366,20 @@ export default function AdminPanel() {
     window.location.href = "/login";
   };
 
+  const createFieldErrors = useMemo(
+    () => validateDepartmentForm(createForm, { passwordOptional: false }),
+    [createForm]
+  );
+  const createHasErrors = Object.keys(createFieldErrors).length > 0;
+
   const handleCreate = async (e) => {
     e.preventDefault();
-    setError("");
-    if (!createForm.password || createForm.password.length < 6) {
-      setError("Password must be at least 6 characters.");
+    setCreateFormError("");
+    if (createHasErrors) {
+      setCreateFormError("Please fix the highlighted fields before continuing.");
       return;
     }
+    setCreateSubmitting(true);
     try {
       await createAdminDepartment({
         name: createForm.name.trim(),
@@ -293,15 +392,19 @@ export default function AdminPanel() {
       setShowCreate(false);
       setCreateForm(defaultCreateForm());
       setCreateDistError("");
+      setCreateFormError("");
       await load();
     } catch (err) {
-      setError(err?.response?.data?.detail || "Create failed.");
+      setCreateFormError(extractApiErrorMessage(err, "Create failed."));
+    } finally {
+      setCreateSubmitting(false);
     }
   };
 
   const openEdit = async (id) => {
     setError("");
     setEditDistError("");
+    setEditFormError("");
     setEditLoading(true);
     setEditingId(id);
     try {
@@ -322,7 +425,7 @@ export default function AdminPanel() {
         },
       });
     } catch (err) {
-      setError(err?.response?.data?.detail || "Failed to load department.");
+      setError(extractApiErrorMessage(err, "Failed to load department."));
       setEditingId(null);
       setEditForm(null);
     } finally {
@@ -330,10 +433,28 @@ export default function AdminPanel() {
     }
   };
 
+  const closeEdit = () => {
+    setEditingId(null);
+    setEditForm(null);
+    setEditFormError("");
+    setEditDistError("");
+  };
+
+  const editFieldErrors = useMemo(
+    () => (editForm ? validateDepartmentForm(editForm, { passwordOptional: true }) : {}),
+    [editForm]
+  );
+  const editHasErrors = Object.keys(editFieldErrors).length > 0;
+
   const handleEditSave = async (e) => {
     e.preventDefault();
     if (!editingId || !editForm) return;
-    setError("");
+    setEditFormError("");
+    if (editHasErrors) {
+      setEditFormError("Please fix the highlighted fields before continuing.");
+      return;
+    }
+    setEditSubmitting(true);
     try {
       const body = {
         name: editForm.name.trim(),
@@ -346,11 +467,12 @@ export default function AdminPanel() {
         body.password = editForm.password.trim();
       }
       await updateAdminDepartment(editingId, body);
-      setEditingId(null);
-      setEditForm(null);
+      closeEdit();
       await load();
     } catch (err) {
-      setError(err?.response?.data?.detail || "Save failed.");
+      setEditFormError(extractApiErrorMessage(err, "Save failed."));
+    } finally {
+      setEditSubmitting(false);
     }
   };
 
@@ -365,7 +487,7 @@ export default function AdminPanel() {
       });
       await load();
     } catch (err) {
-      setError(err?.response?.data?.detail || "Delete failed.");
+      setError(extractApiErrorMessage(err, "Delete failed."));
     }
   };
 
@@ -404,6 +526,7 @@ export default function AdminPanel() {
             onClick={() => {
               setCreateForm(defaultCreateForm());
               setCreateDistError("");
+              setCreateFormError("");
               setShowCreate(true);
             }}
             className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700"
@@ -551,7 +674,10 @@ export default function AdminPanel() {
       {showCreate && (
         <div
           className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4"
-          onClick={() => setShowCreate(false)}
+          onClick={() => {
+            setShowCreate(false);
+            setCreateFormError("");
+          }}
           role="presentation"
         >
           <div
@@ -560,20 +686,41 @@ export default function AdminPanel() {
             role="presentation"
           >
             <h3 className="text-lg font-semibold mb-4">Create department</h3>
-            <form onSubmit={handleCreate} className="space-y-3">
+            <form onSubmit={handleCreate} className="space-y-3" noValidate>
               <DepartmentFormFields
                 form={createForm}
                 setForm={setCreateForm}
                 distError={createDistError}
                 setDistError={setCreateDistError}
                 passwordOptional={false}
+                errors={createFieldErrors}
               />
+              {createFormError && (
+                <div
+                  role="alert"
+                  className="text-sm text-red-700 bg-red-50 border border-red-100 rounded-lg px-3 py-2 whitespace-pre-line break-words"
+                >
+                  {createFormError}
+                </div>
+              )}
               <div className="flex justify-end gap-2 pt-2">
-                <button type="button" className="px-3 py-2 rounded border" onClick={() => setShowCreate(false)}>
+                <button
+                  type="button"
+                  className="px-3 py-2 rounded border"
+                  onClick={() => {
+                    setShowCreate(false);
+                    setCreateFormError("");
+                  }}
+                >
                   Cancel
                 </button>
-                <button type="submit" className="px-4 py-2 rounded bg-indigo-600 text-white">
-                  Create
+                <button
+                  type="submit"
+                  disabled={createSubmitting || createHasErrors}
+                  title={createHasErrors ? "Fix the highlighted fields to continue." : undefined}
+                  className="px-4 py-2 rounded bg-indigo-600 text-white disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {createSubmitting ? "Creating…" : "Create"}
                 </button>
               </div>
             </form>
@@ -584,10 +731,7 @@ export default function AdminPanel() {
       {editingId && (
         <div
           className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4"
-          onClick={() => {
-            setEditingId(null);
-            setEditForm(null);
-          }}
+          onClick={closeEdit}
           role="presentation"
         >
           <div
@@ -599,27 +743,34 @@ export default function AdminPanel() {
             {editLoading || !editForm ? (
               <div className="text-slate-500 py-8 text-center">Loading…</div>
             ) : (
-              <form onSubmit={handleEditSave} className="space-y-3">
+              <form onSubmit={handleEditSave} className="space-y-3" noValidate>
                 <DepartmentFormFields
                   form={editForm}
                   setForm={setEditForm}
                   distError={editDistError}
                   setDistError={setEditDistError}
                   passwordOptional
+                  errors={editFieldErrors}
                 />
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    className="px-3 py-2 rounded border"
-                    onClick={() => {
-                      setEditingId(null);
-                      setEditForm(null);
-                    }}
+                {editFormError && (
+                  <div
+                    role="alert"
+                    className="text-sm text-red-700 bg-red-50 border border-red-100 rounded-lg px-3 py-2 whitespace-pre-line break-words"
                   >
+                    {editFormError}
+                  </div>
+                )}
+                <div className="flex justify-end gap-2 pt-2">
+                  <button type="button" className="px-3 py-2 rounded border" onClick={closeEdit}>
                     Cancel
                   </button>
-                  <button type="submit" className="px-4 py-2 rounded bg-indigo-600 text-white">
-                    Save changes
+                  <button
+                    type="submit"
+                    disabled={editSubmitting || editHasErrors}
+                    title={editHasErrors ? "Fix the highlighted fields to continue." : undefined}
+                    className="px-4 py-2 rounded bg-indigo-600 text-white disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    {editSubmitting ? "Saving…" : "Save changes"}
                   </button>
                 </div>
               </form>

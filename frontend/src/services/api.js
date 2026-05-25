@@ -33,15 +33,58 @@ const isMicrosoftDependentRequest = (url) => {
   return MS_DEPENDENT_PATH_PATTERNS.some((re) => re.test(url));
 };
 
+/**
+ * Safely extract a human-readable error string from an axios/FastAPI error.
+ *
+ * FastAPI validation errors (HTTP 422) return `detail` as an array of objects
+ * (e.g. `[{ type, loc, msg, ... }]`). Passing that directly into React state
+ * and then rendering `{error}` throws "Objects are not valid as a React child"
+ * and crashes the tree. Use this helper everywhere we surface API errors.
+ */
+export const extractApiErrorMessage = (error, fallback = "Request failed.") => {
+  const data = error?.response?.data;
+  const detail = data?.detail;
+  if (typeof detail === "string" && detail.trim()) {
+    return detail;
+  }
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (!item) return "";
+        if (typeof item === "string") return item;
+        if (typeof item !== "object") return String(item);
+        const msg = typeof item.msg === "string" ? item.msg : "";
+        const loc = Array.isArray(item.loc)
+          ? item.loc.filter((p) => p !== "body" && p !== undefined && p !== null).join(".")
+          : "";
+        if (loc && msg) return `${loc}: ${msg}`;
+        return msg || "";
+      })
+      .filter(Boolean);
+    if (messages.length) return messages.join("; ");
+  }
+  if (detail && typeof detail === "object" && typeof detail.msg === "string") {
+    return detail.msg;
+  }
+  const message = data?.message;
+  if (typeof message === "string" && message.trim()) {
+    return message;
+  }
+  if (typeof error?.message === "string" && error.message.trim()) {
+    return error.message;
+  }
+  return fallback;
+};
+
 api.interceptors.response.use(
   (response) => response,
   (error) => {
     const status = error?.response?.status;
     const url = error?.config?.url || "";
-    const detail = error?.response?.data?.detail || error?.response?.data?.message || "";
+    const detailText = extractApiErrorMessage(error, "");
     const looksLikeMsFailure =
       status === 401 || status === 502 ||
-      (typeof detail === "string" && /microsoft|onedrive|graph|token/i.test(detail));
+      (typeof detailText === "string" && /microsoft|onedrive|graph|token/i.test(detailText));
     if (looksLikeMsFailure && isMicrosoftDependentRequest(url) && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent(MICROSOFT_CONNECTION_LOST_EVENT));
     }

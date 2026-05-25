@@ -1,5 +1,12 @@
 import React, { useEffect, useState } from "react";
-import { clearDashboardSessionCache, getAppJwt, loginApp, parseJwtPayload, setAppJwt } from "../services/api";
+import {
+  clearDashboardSessionCache,
+  extractApiErrorMessage,
+  getAppJwt,
+  loginApp,
+  parseJwtPayload,
+  setAppJwt,
+} from "../services/api";
 
 export default function Login() {
   useEffect(() => {
@@ -31,7 +38,7 @@ export default function Login() {
         window.location.href = "/dashboard";
       }
     } catch (err) {
-      setError(err?.response?.data?.detail || "Login failed.");
+      setError(extractApiErrorMessage(err, "Login failed."));
     } finally {
       setLoading(false);
     }
