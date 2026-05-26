@@ -309,6 +309,42 @@ export const getRunDetails = async (runId) => {
   return response.data;
 };
 
+/**
+ * Atomic snapshot of the most recent runs + their files in one request.
+ *
+ * Backed by `GET /runs/recent-files?limit=N`. Used by the realtime dashboard
+ * so we never fan-out N parallel `/runs/{id}/files` calls and never end up
+ * showing a partial subset of files during a refresh.
+ *
+ * Response shape: `[{ run_id, run_metadata, files }]`, ordered newest-first.
+ */
+export const getRecentRunFiles = async ({ limit = 20 } = {}) => {
+  const response = await api.get("/runs/recent-files", { params: { limit } });
+  return Array.isArray(response.data) ? response.data : [];
+};
+
+/**
+ * Paginated, files-free run history. Backed by `GET /runs/history`. The
+ * runs/history page calls this when the user navigates pages; expansion of
+ * a row still goes through `getRunFiles(runId)` lazily.
+ *
+ * Response shape: `{ items, total, page, page_size, total_pages }`.
+ */
+export const getRunsHistory = async ({ page = 1, pageSize = 20 } = {}) => {
+  const response = await api.get("/runs/history", {
+    params: { page, page_size: pageSize },
+  });
+  return (
+    response.data || {
+      items: [],
+      total: 0,
+      page,
+      page_size: pageSize,
+      total_pages: 1,
+    }
+  );
+};
+
 export const getAccessibilityDetail = async (pdfId, jsonId) => {
   const response = await api.get("/accessibility-detail", {
     params: { pdf_id: pdfId, json_id: jsonId },

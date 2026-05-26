@@ -26,7 +26,7 @@ export default function Navbar({
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           {isRunning ? (
             <div className="flex items-center gap-3">
-              <Button disabled className="flex items-center gap-2">
+              <Button disabled className="flex items-center gap-2 !bg-amber-500 !text-white hover:!bg-amber-500">
                 <span className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
                 <span className="hidden sm:inline">Running...</span>
               </Button>

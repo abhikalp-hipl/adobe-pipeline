@@ -37,7 +37,8 @@ import {
   getEmailGroup,
   getFiles,
   getRunFiles,
-  getRuns,
+  getRecentRunFiles,
+  getRunsHistory,
   getSettings,
   getAccessibilityDetail,
   downloadAccessibilityReportXlsx,
@@ -81,10 +82,20 @@ const EMPTY_SUMMARY = {
 };
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const DASHBOARD_CACHE_TTL_MS = 60 * 1000;
+// Recent-activity caches all derive from the same `/runs/recent-files`
+// snapshot, so they share a TTL. Setting it long (30 min) prevents the
+// dashboard from temporarily showing stale-but-shrunken data after a
+// refresh-races-the-backend scenario: until we get a fresh snapshot we
+// keep rendering the last known good one.
+const DASHBOARD_CACHE_TTL_MS = 30 * 60 * 1000;
 const RUN_FILES_CACHE_TTL_MS = 30 * 60 * 1000;
 const FOLDER_FILES_CACHE_TTL_MS = 30 * 1000;
 const FOLDER_FILES_STORAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// How many recent runs the dashboard surface tracks. Older runs live on the
+// dedicated history page (paginated server-side).
+const DASHBOARD_RECENT_RUNS_LIMIT = 20;
+// Default page size for the history page.
+const HISTORY_PAGE_SIZE = 20;
 // Minimum gap between automatic background refreshes triggered by tab
 // switches / window focus. Prevents API spam if the user rapidly clicks
 // between sidebar tabs; SSE-driven refreshes always go through.
@@ -379,6 +390,10 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   const [runs, setRuns] = useState(
     () => readSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.runs), DASHBOARD_CACHE_TTL_MS, [])
   );
+  // Paginated history state: total count + total pages drive the pager UI;
+  // the visible page itself is held in `runs` (server-paged).
+  const [runsTotal, setRunsTotal] = useState(0);
+  const [runsTotalPages, setRunsTotalPages] = useState(1);
   const [expandedRunId, setExpandedRunId] = useState("");
   const [runFilesByRunId, setRunFilesByRunId] = useState(
     () => readSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.runFilesByRunId), RUN_FILES_CACHE_TTL_MS, {})
@@ -421,6 +436,19 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   // Timestamps of the last tab-switch / focus refresh per activePage, used for
   // the throttle in the SWR revalidation effect.
   const lastTabRefreshRef = useRef({});
+  // In-flight refresh dedup. Concurrent refreshes (SSE idle + focus + tab
+  // switch firing close together) used to fight over dashboardFiles state
+  // and could briefly drop it to a partial list. Now we share a single
+  // in-flight promise across overlapping callers; later callers await the
+  // same one instead of starting a parallel request.
+  const inFlightDashboardRef = useRef(null);
+  const inFlightHistoryRef = useRef(null);
+  // The most recent runsPage the user is viewing. SSE events only refresh
+  // history when this is 1 (page 1 = newest, so realtime is meaningful).
+  const runsPageRef = useRef(1);
+  // Stable pointer to the most recent runs list, used by refreshRunsHistory
+  // without forcing the callback to re-create on every list change.
+  const runsRef = useRef(runs);
 
   const intervalOptions = [1, 2, 5, 10, 15, 30, 60];
   const showRunningState = isRunNowPending || isPipelineRunning;
@@ -563,6 +591,10 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   }, [runFilesByRunId]);
 
   useEffect(() => {
+    runsRef.current = runs;
+  }, [runs]);
+
+  useEffect(() => {
     prefetchAllFolderFiles();
   }, [prefetchAllFolderFiles]);
 
@@ -586,92 +618,137 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     };
   }, []);
 
-  const refreshDashboard = useCallback(async ({ full = false } = {}) => {
-    setIsLoadingDashboardFiles((dashboardFiles || []).length === 0);
-    try {
-      const data = await getRuns();
-      const nextRuns = Array.isArray(data) ? data : [];
-      setRuns(nextRuns);
-      writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.runs), nextRuns);
-      if (nextRuns.length === 0) {
-        setDashboardFiles([]);
-        writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardFiles), []);
+  // Atomic dashboard refresh: a single backend call returns recent runs +
+  // their files. Replaces the legacy `getRuns()` -> N x `getRunFiles()`
+  // fan-out, which was racy, throttled OneDrive, and could briefly leave
+  // the dashboard rendering only a subset of files during a refresh.
+  //
+  // Concurrent callers (SSE idle, window focus, tab switch) share a single
+  // in-flight promise via `inFlightDashboardRef`. Failed refreshes never
+  // overwrite cached state — we keep the last good snapshot visible.
+  //
+  // IMPORTANT: this never touches the `runs` state. The runs/history page
+  // is server-paginated and owned exclusively by `refreshRunsHistory`;
+  // mutating it from here would scramble the user's view when they're
+  // browsing a non-first history page.
+  const refreshDashboard = useCallback(async () => {
+    if (inFlightDashboardRef.current) {
+      return inFlightDashboardRef.current;
+    }
+    const promise = (async () => {
+      setIsLoadingDashboardFiles((dashboardFiles || []).length === 0);
+      try {
+        const payload = await getRecentRunFiles({ limit: DASHBOARD_RECENT_RUNS_LIMIT });
+        const entries = Array.isArray(payload) ? payload : [];
+
+        const existingRunFiles = runFilesByRunIdRef.current || {};
+        const mergedRunFilesById = { ...existingRunFiles };
+        const recentDashboardFiles = [];
+        for (const entry of entries) {
+          const runId = entry?.run_id || entry?.run_metadata?.run_id;
+          if (!runId) continue;
+          const normalizedFiles = normalizeRunFiles(entry?.files || []);
+          mergedRunFilesById[runId] = normalizedFiles;
+          for (const file of normalizedFiles) {
+            if (file?.name) recentDashboardFiles.push(file);
+          }
+        }
+        recentDashboardFiles.sort(
+          (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
+        );
+
+        setRunFilesByRunId(mergedRunFilesById);
+        writeSessionCache(
+          scopedCacheKey(DASHBOARD_CACHE_KEYS.runFilesByRunId),
+          mergedRunFilesById
+        );
+        setDashboardFiles(recentDashboardFiles);
+        writeSessionCache(
+          scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardFiles),
+          recentDashboardFiles
+        );
         const updatedAt = new Date().toISOString();
         setLastDashboardUpdatedAt(updatedAt);
-        writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardUpdatedAt), updatedAt);
-        return;
+        writeSessionCache(
+          scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardUpdatedAt),
+          updatedAt
+        );
+      } catch {
+        // Preserve last good snapshot on failure (retryability requirement).
+        setError("Failed to refresh dashboard.");
+      } finally {
+        setIsLoadingDashboardFiles(false);
       }
-      // Fast path for live refresh: only fetch missing recent runs.
-      const candidateRuns = nextRuns.slice(0, full ? 100 : 20);
-      const existingRunFiles = runFilesByRunIdRef.current || {};
-      const idsToFetch = candidateRuns
-        .map((item) => item.run_id)
-        .filter((runId) => full || !existingRunFiles[runId]);
-      const settledRows = await Promise.allSettled(idsToFetch.map((runId) => getRunFiles(runId)));
-      // Preserve cached values for runs whose refresh rejected so we don't
-      // silently drop them from the dashboard.
-      const fetchedRunFilesById = {};
-      let lostRunsWithoutCache = false;
-      settledRows.forEach((entry, idx) => {
-        const runId = idsToFetch[idx];
-        if (entry.status === "fulfilled") {
-          fetchedRunFilesById[runId] = normalizeRunFiles(entry.value);
-        } else if (existingRunFiles[runId]) {
-          fetchedRunFilesById[runId] = existingRunFiles[runId];
-        } else {
-          lostRunsWithoutCache = true;
-        }
-      });
-      const mergedRunFilesById = { ...existingRunFiles, ...fetchedRunFilesById };
-      setRunFilesByRunId(mergedRunFilesById);
-      writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.runFilesByRunId), mergedRunFilesById);
-
-      const normalized = candidateRuns
-        .flatMap((run) => mergedRunFilesById[run.run_id] || [])
-        .filter((item) => Boolean(item?.name));
-      normalized.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
-
-      // If some runs failed to load AND we have no cached fallback for them,
-      // keep the previous dashboardFiles instead of replacing it with a shorter
-      // (potentially incomplete) list.
-      const previousDashboardFiles = dashboardFiles || [];
-      if (lostRunsWithoutCache && previousDashboardFiles.length > normalized.length) {
-        setError("Some runs failed to load; showing last known data.");
-      } else {
-        const nextDashboardFiles = normalized;
-        setDashboardFiles(nextDashboardFiles);
-        writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardFiles), nextDashboardFiles);
-      }
-      const updatedAt = new Date().toISOString();
-      setLastDashboardUpdatedAt(updatedAt);
-      writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardUpdatedAt), updatedAt);
-    } catch {
-      setError("Failed to refresh dashboard.");
+    })();
+    inFlightDashboardRef.current = promise;
+    try {
+      return await promise;
     } finally {
-      setIsLoadingDashboardFiles(false);
+      inFlightDashboardRef.current = null;
     }
   }, [dashboardFiles]);
 
+  // Paginated history loader for the runs/history page. Caches the current
+  // page into `runs` (and into session storage on page 1 only — older pages
+  // are cheap to re-fetch and would otherwise stomp the dashboard cache).
+  //
+  // Stable identity (no React deps): we access "current runs" through the
+  // setRuns updater to avoid re-creating this callback on every run-list
+  // change (which would churn refs and trip up the SSE effect's stability).
+  const refreshRunsHistory = useCallback(
+    async ({ page = 1, pageSize = HISTORY_PAGE_SIZE } = {}) => {
+      const dedupKey = `${page}:${pageSize}`;
+      if (inFlightHistoryRef.current?.key === dedupKey) {
+        return inFlightHistoryRef.current.promise;
+      }
+      const promise = (async () => {
+        // Show the loading spinner only on a true cold start (no runs yet).
+        if (!Array.isArray(runsRef.current) || runsRef.current.length === 0) {
+          setIsLoadingRuns(true);
+        }
+        try {
+          const data = await getRunsHistory({ page, pageSize });
+          const items = Array.isArray(data?.items) ? data.items : [];
+          const total = Number(data?.total ?? items.length) || 0;
+          const totalPages = Number(data?.total_pages ?? 1) || 1;
+          setRunsTotal(total);
+          setRunsTotalPages(totalPages);
+          if (page === 1) {
+            setRuns(items);
+            writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.runs), items);
+          } else {
+            // Past page 1 we replace the visible window without touching
+            // session cache (those are historical and we don't want them
+            // overriding the realtime page-1 cache).
+            setRuns(items);
+          }
+        } catch {
+          setError("Failed to fetch runs.");
+        } finally {
+          setIsLoadingRuns(false);
+        }
+      })();
+      inFlightHistoryRef.current = { key: dedupKey, promise };
+      try {
+        return await promise;
+      } finally {
+        if (inFlightHistoryRef.current?.key === dedupKey) {
+          inFlightHistoryRef.current = null;
+        }
+      }
+    },
+    []
+  );
+
+  // Convenience: refresh whichever history page the user is currently on.
+  // Called from SSE/focus/tab handlers — but only when the visible page is 1
+  // (realtime events are only meaningful for the newest page).
   const refreshRuns = useCallback(async () => {
-    setIsLoadingRuns((runs || []).length === 0);
-    try {
-      const data = await getRuns();
-      const nextRuns = Array.isArray(data) ? data : [];
-      setRuns(nextRuns);
-      writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.runs), nextRuns);
-    } catch {
-      setError("Failed to fetch runs.");
-    } finally {
-      setIsLoadingRuns(false);
-    }
-  }, [runs]);
+    return refreshRunsHistory({ page: runsPageRef.current || 1 });
+  }, [refreshRunsHistory]);
 
   useEffect(() => {
-    refreshRuns();
-  }, []);
-
-  useEffect(() => {
-    refreshDashboard({ full: true });
+    refreshDashboard();
   }, []);
 
   // Keep the latest refresh callbacks in refs so the SSE effect below stays
@@ -680,6 +757,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   // recreated).
   const refreshDashboardRef = useRef(refreshDashboard);
   const refreshRunsRef = useRef(refreshRuns);
+  const refreshRunsHistoryRef = useRef(refreshRunsHistory);
   const refreshFolderCountsRef = useRef(refreshFolderCounts);
   const refreshSelectedFolderFilesRef = useRef(refreshSelectedFolderFiles);
   useEffect(() => {
@@ -689,17 +767,48 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     refreshRunsRef.current = refreshRuns;
   }, [refreshRuns]);
   useEffect(() => {
+    refreshRunsHistoryRef.current = refreshRunsHistory;
+  }, [refreshRunsHistory]);
+  useEffect(() => {
     refreshFolderCountsRef.current = refreshFolderCounts;
   }, [refreshFolderCounts]);
   useEffect(() => {
     refreshSelectedFolderFilesRef.current = refreshSelectedFolderFiles;
   }, [refreshSelectedFolderFiles]);
+  useEffect(() => {
+    runsPageRef.current = runsPage;
+  }, [runsPage]);
 
   // --- Realtime pipeline lifecycle via SSE ---------------------------------
   // The backend pushes "running" / "idle" events from both manual and
   // scheduled runs (see app/api/routes/scheduler.py /scheduler/events). The
   // frontend reacts identically to both — Navbar's running state is purely
   // derived from these events; no polling is needed.
+  //
+  // Realtime data refreshes are intentionally scoped to *recent* surfaces:
+  //   - dashboard (always)
+  //   - runs/history page only when the user is on page 1 (= newest)
+  //   - folder files only when the user is on the folder page
+  // Older history pages are NOT realtime — the user has to navigate to see
+  // updates, which is fine because realtime updates don't affect them.
+  const triggerRealtimeRefresh = useCallback(() => {
+    refreshDashboardRef.current?.();
+    if (activePageRef.current === "runs" && (runsPageRef.current || 1) === 1) {
+      refreshRunsHistoryRef.current?.({ page: 1 });
+    }
+    refreshFolderCountsRef.current?.();
+    if (activePageRef.current === "folder") {
+      refreshSelectedFolderFilesRef.current?.(selectedFolderRef.current, {
+        force: true,
+        background: true,
+      });
+    }
+  }, []);
+  const triggerRealtimeRefreshRef = useRef(triggerRealtimeRefresh);
+  useEffect(() => {
+    triggerRealtimeRefreshRef.current = triggerRealtimeRefresh;
+  }, [triggerRealtimeRefresh]);
+
   useEffect(() => {
     const handleEvent = (payload) => {
       if (!payload || typeof payload !== "object") return;
@@ -726,15 +835,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
         // snapshot for an already-idle pipeline shouldn't trigger a refresh
         // (the on-mount effects already loaded data).
         if (wasRunning || payload.type !== "snapshot") {
-          refreshDashboardRef.current?.();
-          refreshRunsRef.current?.();
-          refreshFolderCountsRef.current?.();
-          if (activePageRef.current === "folder") {
-            refreshSelectedFolderFilesRef.current?.(selectedFolderRef.current, {
-              force: true,
-              background: true,
-            });
-          }
+          triggerRealtimeRefreshRef.current?.();
         }
       }
     };
@@ -743,9 +844,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
       // On reconnect (the EventSource retries automatically) the backend
       // re-sends a snapshot, but pull fresh data anyway in case events were
       // missed while disconnected.
-      refreshDashboardRef.current?.();
-      refreshRunsRef.current?.();
-      refreshFolderCountsRef.current?.();
+      triggerRealtimeRefreshRef.current?.();
     };
 
     const dispose = subscribeSchedulerEvents({
@@ -758,7 +857,8 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   // --- SWR-style revalidation on tab switch and window focus ---------------
   // Both effects use the *Ref pinned callbacks above so changing data doesn't
   // re-fire them; they only react to activePage (and expandedRunId for the
-  // runs panel).
+  // runs panel). History navigation is NOT realtime — refreshing history
+  // here only revalidates the currently-visible page.
   useEffect(() => {
     const now = Date.now();
     const last = lastTabRefreshRef.current[activePage] || 0;
@@ -768,7 +868,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     if (activePage === "dashboard") {
       refreshDashboardRef.current?.();
     } else if (activePage === "runs") {
-      refreshRunsRef.current?.();
+      refreshRunsHistoryRef.current?.({ page: runsPageRef.current || 1 });
       if (expandedRunId) {
         getRunFiles(expandedRunId)
           .then((files) => {
@@ -796,8 +896,9 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     const onFocus = () => {
       lastTabRefreshRef.current[activePage] = 0; // bypass throttle on explicit focus
       if (activePage === "dashboard") refreshDashboardRef.current?.();
-      else if (activePage === "runs") refreshRunsRef.current?.();
-      else if (activePage === "folder") {
+      else if (activePage === "runs") {
+        refreshRunsHistoryRef.current?.({ page: runsPageRef.current || 1 });
+      } else if (activePage === "folder") {
         refreshSelectedFolderFilesRef.current?.(selectedFolderRef.current, {
           force: true,
           background: true,
@@ -1427,12 +1528,10 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   const fileCount = (files || []).length;
   const filteredCount = (filteredFiles || []).length;
   const dashboardLastUpdatedLabel = lastDashboardUpdatedAt ? formatRelativeTime(lastDashboardUpdatedAt) : "-";
-  const runsPageSize = 20;
-  const runsTotalPages = Math.max(1, Math.ceil((runs?.length || 0) / runsPageSize));
-  const paginatedRuns = useMemo(
-    () => (runs || []).slice((runsPage - 1) * runsPageSize, runsPage * runsPageSize),
-    [runs, runsPage]
-  );
+  // History pagination is server-side: `runs` already contains exactly the
+  // visible page (HISTORY_PAGE_SIZE items, or fewer on the last page).
+  const runsPageSize = HISTORY_PAGE_SIZE;
+  const paginatedRuns = runs || [];
 
   const jsonSections = useMemo(() => {
     if (!fileContent || typeof fileContent !== "object" || Array.isArray(fileContent)) {
@@ -1561,10 +1660,13 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     folderJsonCompanionPdfId,
   ]);
 
+  // Server-side pagination: refresh the visible history page whenever the
+  // user changes page (or on initial mount with runsPage = 1).
   useEffect(() => {
-    setRunsPage(1);
-  }, [runs]);
+    refreshRunsHistoryRef.current?.({ page: runsPage });
+  }, [runsPage]);
 
+  // Clamp page in bounds after a refresh shrinks the total page count.
   useEffect(() => {
     if (runsPage > runsTotalPages) {
       setRunsPage(runsTotalPages);
