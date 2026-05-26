@@ -1,16 +1,24 @@
+import asyncio
+import json
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.db.database import SessionLocal
 from app.db.models import DepartmentConfig, NotificationSettings
-from app.services.auth.app_auth import CurrentUser, require_dept_user
+from app.services.auth.app_auth import CurrentUser, decode_access_token, require_dept_user
 from app.services.scheduler import Scheduler
 
 router = APIRouter(prefix="/scheduler", tags=["scheduler"])
+
+# Keepalive cadence for idle SSE connections (proxies often kill silent
+# streams after ~60s).
+SSE_KEEPALIVE_SECONDS = 20
 
 
 class SchedulerStatusResponse(BaseModel):
@@ -123,6 +131,79 @@ async def run_scheduler_now(
             detail="Pipeline is already running for this department.",
         )
     return RunNowResponse(detail="Processing started")
+
+
+@router.get("/events")
+async def scheduler_events(
+    request: Request,
+    token: Annotated[str | None, Query(description="JWT token (EventSource cannot send headers).")] = None,
+) -> StreamingResponse:
+    """
+    Server-Sent Events stream of pipeline lifecycle changes for the caller's
+    department. Authenticates via either an `Authorization: Bearer <jwt>` header
+    or a `?token=<jwt>` query parameter (required for the browser EventSource
+    API, which cannot set custom headers).
+
+    Each frame is a JSON object such as:
+      {"pipeline_status": "running", "department_id": "...", "run_id": "...", ...}
+      {"pipeline_status": "idle",    "department_id": "...", "run_id": "...", "success": true, ...}
+      {"type": "snapshot", "pipeline_status": "running"|"idle", ...}    # initial state on connect
+    """
+    raw_token = token or ""
+    if not raw_token:
+        auth_header = request.headers.get("authorization") or ""
+        if auth_header.lower().startswith("bearer "):
+            raw_token = auth_header.split(" ", 1)[1].strip()
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing token.")
+
+    user = decode_access_token(raw_token)
+    if user.role != "dept_user" or not user.department_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Department user access required.")
+
+    scheduler = _get_scheduler(request=request)
+    queue = scheduler.subscribe_events(user.department_id)
+
+    async def event_generator():
+        try:
+            # Initial snapshot so the UI shows correct state immediately on connect
+            # (and on every reconnect — the client can use this to recover from
+            # missed events while disconnected).
+            status_now = scheduler.get_pipeline_status(user.department_id)
+            snapshot = {
+                "type": "snapshot",
+                "pipeline_status": "running" if status_now.get("is_running") else "idle",
+                "department_id": user.department_id,
+                "run_id": None,
+                "timestamp": datetime.now(UTC).isoformat(),
+                **{k: v for k, v in status_now.items() if k != "is_running"},
+            }
+            yield f"data: {json.dumps(snapshot, default=str)}\n\n"
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_SECONDS)
+                except asyncio.TimeoutError:
+                    # Comment line — EventSource ignores these, but they keep
+                    # intermediaries from closing an idle connection.
+                    yield ": keep-alive\n\n"
+                    continue
+                yield f"data: {json.dumps(payload, default=str)}\n\n"
+        finally:
+            scheduler.unsubscribe_events(user.department_id, queue)
+
+    headers = {
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",  # disable buffering on nginx/uvicorn proxies
+        "Connection": "keep-alive",
+    }
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers=headers,
+    )
 
 
 async def _persist_department_scheduler_settings(

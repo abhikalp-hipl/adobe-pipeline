@@ -43,6 +43,7 @@ import {
   downloadAccessibilityReportXlsx,
   getScheduler,
   runNow,
+  subscribeSchedulerEvents,
   saveSettings,
   normalizeRunFiles,
   updateScheduler,
@@ -81,9 +82,13 @@ const EMPTY_SUMMARY = {
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DASHBOARD_CACHE_TTL_MS = 60 * 1000;
-const RUN_FILES_CACHE_TTL_MS = 5 * 60 * 1000;
+const RUN_FILES_CACHE_TTL_MS = 30 * 60 * 1000;
 const FOLDER_FILES_CACHE_TTL_MS = 30 * 1000;
 const FOLDER_FILES_STORAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// Minimum gap between automatic background refreshes triggered by tab
+// switches / window focus. Prevents API spam if the user rapidly clicks
+// between sidebar tabs; SSE-driven refreshes always go through.
+const TAB_REFRESH_MIN_INTERVAL_MS = 5_000;
 const DASHBOARD_CACHE_KEYS = {
   runs: "dashboard_runs_cache_v1",
   dashboardFiles: "dashboard_files_cache_v1",
@@ -410,6 +415,12 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   );
   const isRunNowPendingRef = useRef(false);
   const hasSeenPipelineRunningRef = useRef(false);
+  // True iff the most recent SSE event reported pipeline_status === "running".
+  // Used to detect running -> idle transitions and trigger a single refresh.
+  const wasPipelineRunningRef = useRef(false);
+  // Timestamps of the last tab-switch / focus refresh per activePage, used for
+  // the throttle in the SWR revalidation effect.
+  const lastTabRefreshRef = useRef({});
 
   const intervalOptions = [1, 2, 5, 10, 15, 30, 60];
   const showRunningState = isRunNowPending || isPipelineRunning;
@@ -557,26 +568,6 @@ function Dashboard({ initialActivePage = "dashboard" }) {
 
   useEffect(() => {
     let cancelled = false;
-    const syncPipelineRunning = async () => {
-      try {
-        const scheduler = await getScheduler();
-        if (!cancelled) {
-          setIsPipelineRunning(Boolean(scheduler?.pipeline_status?.is_running));
-        }
-      } catch {
-        if (!cancelled) {
-          setIsPipelineRunning(false);
-        }
-      }
-    };
-    syncPipelineRunning();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
     const loadDepartmentContext = async () => {
       try {
         const dept = await getDepartmentMe();
@@ -617,10 +608,18 @@ function Dashboard({ initialActivePage = "dashboard" }) {
         .map((item) => item.run_id)
         .filter((runId) => full || !existingRunFiles[runId]);
       const settledRows = await Promise.allSettled(idsToFetch.map((runId) => getRunFiles(runId)));
+      // Preserve cached values for runs whose refresh rejected so we don't
+      // silently drop them from the dashboard.
       const fetchedRunFilesById = {};
+      let lostRunsWithoutCache = false;
       settledRows.forEach((entry, idx) => {
+        const runId = idsToFetch[idx];
         if (entry.status === "fulfilled") {
-          fetchedRunFilesById[idsToFetch[idx]] = normalizeRunFiles(entry.value);
+          fetchedRunFilesById[runId] = normalizeRunFiles(entry.value);
+        } else if (existingRunFiles[runId]) {
+          fetchedRunFilesById[runId] = existingRunFiles[runId];
+        } else {
+          lostRunsWithoutCache = true;
         }
       });
       const mergedRunFilesById = { ...existingRunFiles, ...fetchedRunFilesById };
@@ -631,9 +630,18 @@ function Dashboard({ initialActivePage = "dashboard" }) {
         .flatMap((run) => mergedRunFilesById[run.run_id] || [])
         .filter((item) => Boolean(item?.name));
       normalized.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
-      const nextDashboardFiles = normalized;
-      setDashboardFiles(nextDashboardFiles);
-      writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardFiles), nextDashboardFiles);
+
+      // If some runs failed to load AND we have no cached fallback for them,
+      // keep the previous dashboardFiles instead of replacing it with a shorter
+      // (potentially incomplete) list.
+      const previousDashboardFiles = dashboardFiles || [];
+      if (lostRunsWithoutCache && previousDashboardFiles.length > normalized.length) {
+        setError("Some runs failed to load; showing last known data.");
+      } else {
+        const nextDashboardFiles = normalized;
+        setDashboardFiles(nextDashboardFiles);
+        writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardFiles), nextDashboardFiles);
+      }
       const updatedAt = new Date().toISOString();
       setLastDashboardUpdatedAt(updatedAt);
       writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.dashboardUpdatedAt), updatedAt);
@@ -644,89 +652,161 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     }
   }, [dashboardFiles]);
 
+  const refreshRuns = useCallback(async () => {
+    setIsLoadingRuns((runs || []).length === 0);
+    try {
+      const data = await getRuns();
+      const nextRuns = Array.isArray(data) ? data : [];
+      setRuns(nextRuns);
+      writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.runs), nextRuns);
+    } catch {
+      setError("Failed to fetch runs.");
+    } finally {
+      setIsLoadingRuns(false);
+    }
+  }, [runs]);
+
   useEffect(() => {
-    let cancelled = false;
-    const fetchRuns = async () => {
-      setIsLoadingRuns((runs || []).length === 0);
-      try {
-        const data = await getRuns();
-        if (!cancelled) {
-          const nextRuns = Array.isArray(data) ? data : [];
-          setRuns(nextRuns);
-          writeSessionCache(scopedCacheKey(DASHBOARD_CACHE_KEYS.runs), nextRuns);
-        }
-      } catch {
-        if (!cancelled) {
-          setError("Failed to fetch runs.");
-        }
-      } finally {
-        if (!cancelled) {
-          setIsLoadingRuns(false);
-        }
-      }
-    };
-    fetchRuns();
-    return () => {
-      cancelled = true;
-    };
+    refreshRuns();
   }, []);
 
   useEffect(() => {
     refreshDashboard({ full: true });
   }, []);
 
+  // Keep the latest refresh callbacks in refs so the SSE effect below stays
+  // mounted across data updates (otherwise EventSource would close + reopen
+  // every time dashboardFiles/runs changed and the useCallbacks were
+  // recreated).
+  const refreshDashboardRef = useRef(refreshDashboard);
+  const refreshRunsRef = useRef(refreshRuns);
+  const refreshFolderCountsRef = useRef(refreshFolderCounts);
+  const refreshSelectedFolderFilesRef = useRef(refreshSelectedFolderFiles);
   useEffect(() => {
-    if (!isRunNowPending) {
-      return undefined;
-    }
-    let cancelled = false;
-    const pollPipelineStatus = async () => {
-      if (document.visibilityState === "hidden") {
+    refreshDashboardRef.current = refreshDashboard;
+  }, [refreshDashboard]);
+  useEffect(() => {
+    refreshRunsRef.current = refreshRuns;
+  }, [refreshRuns]);
+  useEffect(() => {
+    refreshFolderCountsRef.current = refreshFolderCounts;
+  }, [refreshFolderCounts]);
+  useEffect(() => {
+    refreshSelectedFolderFilesRef.current = refreshSelectedFolderFiles;
+  }, [refreshSelectedFolderFiles]);
+
+  // --- Realtime pipeline lifecycle via SSE ---------------------------------
+  // The backend pushes "running" / "idle" events from both manual and
+  // scheduled runs (see app/api/routes/scheduler.py /scheduler/events). The
+  // frontend reacts identically to both — Navbar's running state is purely
+  // derived from these events; no polling is needed.
+  useEffect(() => {
+    const handleEvent = (payload) => {
+      if (!payload || typeof payload !== "object") return;
+      const next = String(payload.pipeline_status || "").toLowerCase();
+      const wasRunning = wasPipelineRunningRef.current;
+
+      if (next === "running") {
+        wasPipelineRunningRef.current = true;
+        setIsPipelineRunning(true);
         return;
       }
-      try {
-        const scheduler = await getScheduler();
-        if (cancelled) {
-          return;
-        }
-        const running = Boolean(scheduler?.pipeline_status?.is_running);
-        setIsPipelineRunning(running);
-        if (running) {
-          hasSeenPipelineRunningRef.current = true;
-        }
-        if (
-          !running &&
-          isRunNowPendingRef.current &&
-          hasSeenPipelineRunningRef.current
-        ) {
+
+      if (next === "idle") {
+        wasPipelineRunningRef.current = false;
+        setIsPipelineRunning(false);
+        // Clean up manual run-now bookkeeping if a manual trigger was in-flight.
+        if (isRunNowPendingRef.current) {
           isRunNowPendingRef.current = false;
           hasSeenPipelineRunningRef.current = false;
           setIsRunNowPending(false);
-          setIsPipelineRunning(false);
           setSuccess({ file: "" });
-          refreshDashboard();
-          refreshFolderCounts();
-          if (activePageRef.current === "folder") {
-            refreshSelectedFolderFiles(selectedFolderRef.current, { force: true });
-          }
         }
-      } catch {
-        if (!cancelled && isRunNowPendingRef.current) {
-          setError("Failed to fetch pipeline status.");
-          isRunNowPendingRef.current = false;
-          hasSeenPipelineRunningRef.current = false;
-          setIsRunNowPending(false);
-          setIsPipelineRunning(false);
+        // Only refresh on a true running -> idle transition. The initial
+        // snapshot for an already-idle pipeline shouldn't trigger a refresh
+        // (the on-mount effects already loaded data).
+        if (wasRunning || payload.type !== "snapshot") {
+          refreshDashboardRef.current?.();
+          refreshRunsRef.current?.();
+          refreshFolderCountsRef.current?.();
+          if (activePageRef.current === "folder") {
+            refreshSelectedFolderFilesRef.current?.(selectedFolderRef.current, {
+              force: true,
+              background: true,
+            });
+          }
         }
       }
     };
-    pollPipelineStatus();
-    const timer = window.setInterval(pollPipelineStatus, 3000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
+
+    const handleError = () => {
+      // On reconnect (the EventSource retries automatically) the backend
+      // re-sends a snapshot, but pull fresh data anyway in case events were
+      // missed while disconnected.
+      refreshDashboardRef.current?.();
+      refreshRunsRef.current?.();
+      refreshFolderCountsRef.current?.();
     };
-  }, [isRunNowPending, refreshDashboard, refreshFolderCounts, refreshSelectedFolderFiles]);
+
+    const dispose = subscribeSchedulerEvents({
+      onEvent: handleEvent,
+      onError: handleError,
+    });
+    return dispose;
+  }, []);
+
+  // --- SWR-style revalidation on tab switch and window focus ---------------
+  // Both effects use the *Ref pinned callbacks above so changing data doesn't
+  // re-fire them; they only react to activePage (and expandedRunId for the
+  // runs panel).
+  useEffect(() => {
+    const now = Date.now();
+    const last = lastTabRefreshRef.current[activePage] || 0;
+    if (now - last < TAB_REFRESH_MIN_INTERVAL_MS) return;
+    lastTabRefreshRef.current[activePage] = now;
+
+    if (activePage === "dashboard") {
+      refreshDashboardRef.current?.();
+    } else if (activePage === "runs") {
+      refreshRunsRef.current?.();
+      if (expandedRunId) {
+        getRunFiles(expandedRunId)
+          .then((files) => {
+            const normalized = normalizeRunFiles(files);
+            setRunFilesByRunId((prev) => {
+              const next = { ...prev, [expandedRunId]: normalized };
+              writeSessionCache(
+                scopedCacheKey(DASHBOARD_CACHE_KEYS.runFilesByRunId),
+                next
+              );
+              return next;
+            });
+          })
+          .catch(() => {});
+      }
+    } else if (activePage === "folder") {
+      refreshSelectedFolderFilesRef.current?.(selectedFolderRef.current, {
+        force: true,
+        background: true,
+      });
+    }
+  }, [activePage, expandedRunId]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      lastTabRefreshRef.current[activePage] = 0; // bypass throttle on explicit focus
+      if (activePage === "dashboard") refreshDashboardRef.current?.();
+      else if (activePage === "runs") refreshRunsRef.current?.();
+      else if (activePage === "folder") {
+        refreshSelectedFolderFilesRef.current?.(selectedFolderRef.current, {
+          force: true,
+          background: true,
+        });
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [activePage]);
 
   useEffect(() => {
     let cancelled = false;

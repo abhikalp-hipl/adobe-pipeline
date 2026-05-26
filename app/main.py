@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from fastapi import FastAPI
@@ -62,6 +63,10 @@ async def on_startup() -> None:
     await _bootstrap_multidepartment_data()
     scheduler_interval = await _get_persisted_scheduler_interval_seconds()
     app.state.scheduler = Scheduler(interval=scheduler_interval)
+    # Pipeline lifecycle events are published from the scheduler's background
+    # threads; attach the running event loop so they can be marshalled onto it
+    # for SSE subscribers.
+    app.state.scheduler.attach_event_loop(asyncio.get_running_loop())
     app.state.scheduler.start()
 
 

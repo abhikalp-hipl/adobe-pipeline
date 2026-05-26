@@ -159,6 +159,48 @@ export const getScheduler = async () => {
   return response.data;
 };
 
+/**
+ * Open a Server-Sent Events stream of scheduler/pipeline lifecycle updates.
+ *
+ * The browser EventSource API cannot send custom headers, so the JWT is
+ * passed as a query parameter. The backend also accepts a Bearer header for
+ * non-browser callers.
+ *
+ * @param {{ onEvent: (payload: object) => void, onError?: (err: Event) => void }} options
+ * @returns {() => void} disposer that closes the stream
+ */
+export const subscribeSchedulerEvents = ({ onEvent, onError } = {}) => {
+  if (typeof window === "undefined" || typeof window.EventSource !== "function") {
+    return () => {};
+  }
+  const token = getAppJwt();
+  if (!token) {
+    return () => {};
+  }
+  const url = `${API_BASE}/scheduler/events?token=${encodeURIComponent(token)}`;
+  const source = new window.EventSource(url, { withCredentials: false });
+  source.onmessage = (event) => {
+    if (!event?.data) return;
+    try {
+      const payload = JSON.parse(event.data);
+      onEvent?.(payload);
+    } catch {
+      // ignore malformed frames
+    }
+  };
+  source.onerror = (err) => {
+    onError?.(err);
+    // EventSource auto-reconnects on transient errors; we don't close it here.
+  };
+  return () => {
+    try {
+      source.close();
+    } catch {
+      // ignore
+    }
+  };
+};
+
 export const updateScheduler = async ({ interval, schedule_enabled = true }) => {
   const response = await api.post("/scheduler/interval", { interval, schedule_enabled });
   return response.data;

@@ -78,6 +78,80 @@ def _empty_pipeline_status() -> dict[str, object]:
     }
 
 
+class _EventBroker:
+    """
+    Lightweight async pub/sub used to push scheduler lifecycle events to SSE
+    subscribers. Safe to publish from background threads (pipeline runs on
+    threading workers) — publishes are marshalled onto the main asyncio loop
+    via `call_soon_threadsafe`. Each subscriber is a per-department
+    `asyncio.Queue`.
+
+    In-memory only — fine for the current single-worker deployment. For a
+    multi-worker / multi-host setup, swap the queues for Redis pub/sub or
+    PostgreSQL LISTEN/NOTIFY without changing call sites.
+    """
+
+    def __init__(self) -> None:
+        self._subscribers: dict[str, set[asyncio.Queue]] = {}
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def subscribe(self, key: str) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.setdefault(key, set()).add(queue)
+        return queue
+
+    def unsubscribe(self, key: str, queue: asyncio.Queue) -> None:
+        with self._lock:
+            bucket = self._subscribers.get(key)
+            if not bucket:
+                return
+            bucket.discard(queue)
+            if not bucket:
+                self._subscribers.pop(key, None)
+
+    def publish(self, key: str, payload: dict[str, object]) -> None:
+        with self._lock:
+            queues = list(self._subscribers.get(key, ()))
+        if not queues:
+            return
+        loop = self._loop
+        for queue in queues:
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(self._safe_put_nowait, queue, payload)
+            else:
+                try:
+                    queue.put_nowait(payload)
+                except asyncio.QueueFull:
+                    # Drop oldest then enqueue so live state never starves on backlog.
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                    try:
+                        queue.put_nowait(payload)
+                    except Exception:
+                        pass
+
+    @staticmethod
+    def _safe_put_nowait(queue: asyncio.Queue, payload: dict[str, object]) -> None:
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                queue.put_nowait(payload)
+            except Exception:
+                pass
+
+
 class Scheduler:
     def __init__(self, interval: int | None = None, status_listener: Callable[[dict[str, object]], None] | None = None) -> None:
         configured_interval = interval or settings.SCHEDULER_INTERVAL_SECONDS
@@ -100,6 +174,8 @@ class Scheduler:
         self._dept_running: set[str] = set()
         self._dept_status: dict[str, dict[str, object]] = {}
         self._ensured_dept_folders: set[str] = set()
+        self._events = _EventBroker()
+        self._current_run_ids: dict[str, str] = {}
 
     @staticmethod
     def _status_key(department_id: str | None) -> str:
@@ -169,7 +245,7 @@ class Scheduler:
             except Exception:
                 logger.exception("Failed to publish pipeline status update")
 
-    def _mark_pipeline_started(self, department_id: str | None) -> None:
+    def _mark_pipeline_started(self, department_id: str | None, *, run_id: str | None = None) -> None:
         self._set_pipeline_status(
             department_id,
             is_running=True,
@@ -178,6 +254,14 @@ class Scheduler:
             progress=0,
             error=None,
             failed_step=None,
+        )
+        key = self._status_key(department_id)
+        if run_id:
+            self._current_run_ids[key] = run_id
+        self._publish_pipeline_event(
+            department_id=department_id,
+            pipeline_status="running",
+            run_id=self._current_run_ids.get(key),
         )
 
     def _mark_pipeline_progress(self, *, department_id: str | None, filename: str, progress: int) -> None:
@@ -190,14 +274,29 @@ class Scheduler:
             error=None,
             failed_step=None,
         )
+        self._publish_pipeline_event(
+            department_id=department_id,
+            pipeline_status="running",
+            run_id=self._current_run_ids.get(self._status_key(department_id)),
+            current_file=filename,
+            progress=int(max(0, min(99, progress))),
+        )
 
-    def _mark_pipeline_finished(self, department_id: str | None, *, success: bool) -> None:
+    def _mark_pipeline_finished(self, department_id: str | None, *, success: bool, run_id: str | None = None) -> None:
         self._set_pipeline_status(
             department_id,
             is_running=False,
             current_step="COMPLETED" if success else "FAILED",
             current_file=None,
             progress=0,
+        )
+        key = self._status_key(department_id)
+        active_run_id = run_id or self._current_run_ids.pop(key, None)
+        self._publish_pipeline_event(
+            department_id=department_id,
+            pipeline_status="idle",
+            run_id=active_run_id,
+            success=bool(success),
         )
 
     def get_pipeline_status(self, department_id: str | None = None) -> dict[str, object]:
@@ -207,6 +306,35 @@ class Scheduler:
             if status is None:
                 return _empty_pipeline_status()
             return dict(status)
+
+    # --- SSE pub/sub surface ----------------------------------------------------------
+    def attach_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Wire the main asyncio loop so background threads can publish events."""
+        self._events.attach_loop(loop)
+
+    def subscribe_events(self, department_id: str | None) -> asyncio.Queue:
+        return self._events.subscribe(self._status_key(department_id))
+
+    def unsubscribe_events(self, department_id: str | None, queue: asyncio.Queue) -> None:
+        self._events.unsubscribe(self._status_key(department_id), queue)
+
+    def _publish_pipeline_event(
+        self,
+        *,
+        department_id: str | None,
+        pipeline_status: str,
+        run_id: str | None = None,
+        **extra: object,
+    ) -> None:
+        payload: dict[str, object] = {
+            "type": "pipeline",
+            "pipeline_status": pipeline_status,
+            "department_id": department_id,
+            "run_id": run_id,
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+        payload.update(extra)
+        self._events.publish(self._status_key(department_id), payload)
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -475,10 +603,13 @@ class Scheduler:
                 return False
 
         try:
-            if not lock_already_held:
-                self._mark_pipeline_started(department_id)
             run_id = str(uuid.uuid4())
             started_at = datetime.now(UTC)
+            # Always emit a started event tagged with the new run_id so SSE
+            # subscribers can correlate. If schedule_department_run_now already
+            # published a preliminary "running" event, this is a harmless
+            # re-publish that just attaches the run_id.
+            self._mark_pipeline_started(department_id, run_id=run_id)
             logger.info(
                 "%s scheduler run started: run_id=%s department_id=%s",
                 trigger.capitalize(),
@@ -564,7 +695,7 @@ class Scheduler:
                 except Exception:
                     logger.exception("Unexpected error while sending email: run_id=%s", run_id)
 
-                self._mark_pipeline_finished(department_id, success=not run_failed)
+                self._mark_pipeline_finished(department_id, success=not run_failed, run_id=run_id)
                 logger.info("%s scheduler run finished: run_id=%s duration=%s", trigger.capitalize(), run_id, duration)
 
             return run_failed
