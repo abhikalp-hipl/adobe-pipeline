@@ -56,6 +56,7 @@ import {
   getDepartmentMe,
   getDepartmentMicrosoftStatus,
   MICROSOFT_CONNECTION_LOST_EVENT,
+  API_BASE,
 } from "../services/api";
 
 const FOLDERS = [
@@ -1351,14 +1352,14 @@ function Dashboard({ initialActivePage = "dashboard" }) {
 
   const openFile = async (type, url, title, options = {}) => {
     const { companionPdfUrl, jsonFileName } = options;
-    const resolvedUrl = url && url.startsWith("http") ? url : `http://localhost:8000${url || ""}`;
+    const resolvedUrl = url && url.startsWith("http") ? url : `${API_BASE}${url || ""}`;
     let companionPdfId = "";
     if (companionPdfUrl) {
       try {
         const companionResolved =
           companionPdfUrl && companionPdfUrl.startsWith("http")
             ? companionPdfUrl
-            : `http://localhost:8000${companionPdfUrl || ""}`;
+            : `${API_BASE}${companionPdfUrl || ""}`;
         const companionParsed = new URL(companionResolved, window.location.origin);
         companionPdfId = companionParsed.searchParams.get("id") || "";
       } catch {
