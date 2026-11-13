@@ -4,8 +4,28 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+# Resolve .env from an absolute path (project root, or ENV_FILE) so settings never
+# depend on the process working directory.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = Path(os.getenv("ENV_FILE") or PROJECT_ROOT / ".env")
+
 # Ensure .env values are available before Settings is instantiated.
-load_dotenv(dotenv_path=Path(".env"), override=False)
+load_dotenv(dotenv_path=ENV_FILE, override=False)
+
+# Value the project used to ship as the default; never accepted as a real secret.
+_INSECURE_JWT_SECRET = "dev-insecure-change-me"
+_MIN_JWT_SECRET_LENGTH = 32
+
+
+class ConfigError(RuntimeError):
+    """Raised at startup when required configuration is missing or insecure."""
+
+
+def _bool_from_env(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
 def _str_from_env(name: str, default: str) -> str:
@@ -40,14 +60,65 @@ class Settings:
     FRONTEND_ADMIN_URL: str = _str_from_env("FRONTEND_ADMIN_URL", "http://localhost:5173/admin")
     MS_DEPT_OAUTH_PROMPT: str = _str_from_env("MS_DEPT_OAUTH_PROMPT", "select_account")
     MAX_PDF_SIZE_MB: int = _int_from_env("MAX_PDF_SIZE_MB", 100)
-    JWT_SECRET: str = _str_from_env("JWT_SECRET", "dev-insecure-change-me")
+    JWT_SECRET: str = _str_from_env("JWT_SECRET", "")
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = _int_from_env("JWT_EXPIRE_MINUTES", 60 * 24)
     SUPER_ADMIN_USERNAME: str = _str_from_env("SUPER_ADMIN_USERNAME", "admin")
-    SUPER_ADMIN_PASSWORD: str = _str_from_env("SUPER_ADMIN_PASSWORD", "changeme")
+    # No default: required the first time the database is created (see main.py bootstrap).
+    SUPER_ADMIN_PASSWORD: str = _str_from_env("SUPER_ADMIN_PASSWORD", "")
+    # Comma-separated browser origins allowed to call the API cross-origin.
+    # Leave empty when the frontend and API share one origin (nginx proxy).
+    CORS_ORIGINS: str = _str_from_env("CORS_ORIGINS", "")
+    # Interactive API docs (/docs, /redoc, /openapi.json) are off unless enabled.
+    ENABLE_DOCS: bool = _bool_from_env("ENABLE_DOCS", False)
+    # Secure flag for the OAuth cookies. Set COOKIE_SECURE=false only for plain-http local dev.
+    COOKIE_SECURE: bool = _bool_from_env("COOKIE_SECURE", True)
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip().rstrip("/") for o in self.CORS_ORIGINS.split(",") if o.strip()]
 
 
 settings = Settings()
+
+
+def _env_missing(*names: str) -> list[str]:
+    return [name for name in names if not (os.getenv(name) or "").strip()]
+
+
+def validate_settings() -> None:
+    """Fail fast, with one clear message, when required configuration is missing or insecure."""
+    problems: list[str] = []
+
+    if settings.JWT_SECRET == _INSECURE_JWT_SECRET or len(settings.JWT_SECRET) < _MIN_JWT_SECRET_LENGTH:
+        problems.append(
+            f"JWT_SECRET must be set to a random string of at least {_MIN_JWT_SECRET_LENGTH} characters "
+            "(generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\")."
+        )
+
+    if "*" in settings.cors_origins:
+        problems.append("CORS_ORIGINS must list explicit origins; '*' is not allowed.")
+
+    has_adobe_pair = (
+        not _env_missing("ADOBE_CLIENT_ID", "ADOBE_CLIENT_SECRET")
+        or not _env_missing("PDF_SERVICES_CLIENT_ID", "PDF_SERVICES_CLIENT_SECRET")
+    )
+    if not has_adobe_pair:
+        problems.append("ADOBE_CLIENT_ID and ADOBE_CLIENT_SECRET are required.")
+
+    smtp_missing = _env_missing("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "EMAIL_FROM")
+    if smtp_missing:
+        problems.append(f"Missing SMTP settings: {', '.join(smtp_missing)}.")
+
+    if settings.STORAGE_PROVIDER == "onedrive":
+        ms_missing = _env_missing("MS_CLIENT_ID", "MS_CLIENT_SECRET")
+        if ms_missing:
+            problems.append(f"Missing Microsoft settings (required for onedrive storage): {', '.join(ms_missing)}.")
+
+    if problems:
+        raise ConfigError(
+            f"Invalid configuration (env file: {ENV_FILE}):\n  - " + "\n  - ".join(problems)
+        )
 
 if settings.STORAGE_PROVIDER != "onedrive":
     raise ValueError(

@@ -59,7 +59,7 @@ def _set_oauth_cookies(response: Response, *, state: str, department_id: str, or
         key="ms_oauth_state",
         value=state,
         httponly=True,
-        secure=False,
+        secure=settings.COOKIE_SECURE,
         samesite="lax",
         max_age=600,
     )
@@ -67,7 +67,7 @@ def _set_oauth_cookies(response: Response, *, state: str, department_id: str, or
         key="ms_oauth_department_id",
         value=department_id,
         httponly=True,
-        secure=False,
+        secure=settings.COOKIE_SECURE,
         samesite="lax",
         max_age=600,
     )
@@ -75,7 +75,7 @@ def _set_oauth_cookies(response: Response, *, state: str, department_id: str, or
         key="ms_oauth_origin",
         value=origin,
         httponly=True,
-        secure=False,
+        secure=settings.COOKIE_SECURE,
         samesite="lax",
         max_age=600,
     )

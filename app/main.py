@@ -20,8 +20,6 @@ from app.db.database import Base, engine
 from app.db.database import SessionLocal
 from app.db.models import (
     Department,
-    DepartmentConfig,
-    DepartmentCredentials,
     DepartmentEmailMember,
     DepartmentOAuthToken,
     Document,
@@ -31,14 +29,20 @@ from app.db.models import (
     SuperAdmin,
     UserToken,
 )
-from app.core.config import settings as app_settings
+from app.core.config import ConfigError, settings as app_settings, validate_settings
 from app.services.auth.app_auth import hash_password
 from app.services.scheduler import Scheduler
 
-app = FastAPI(title="Document Processing Backend", version="1.0.0")
+app = FastAPI(
+    title="Document Processing Backend",
+    version="1.0.0",
+    docs_url="/docs" if app_settings.ENABLE_DOCS else None,
+    redoc_url="/redoc" if app_settings.ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if app_settings.ENABLE_DOCS else None,
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=app_settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -47,6 +51,7 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def on_startup() -> None:
+    validate_settings()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -248,7 +253,11 @@ async def _bootstrap_multidepartment_data() -> None:
             super_row = (await db.execute(select(SuperAdmin))).scalars().first()
             if not super_row:
                 uname = (app_settings.SUPER_ADMIN_USERNAME or "admin").strip()
-                pwd = app_settings.SUPER_ADMIN_PASSWORD or "changeme"
+                pwd = app_settings.SUPER_ADMIN_PASSWORD
+                if not pwd or pwd == "changeme":
+                    raise ConfigError(
+                        "SUPER_ADMIN_PASSWORD must be set (and not 'changeme') to create the initial super admin."
+                    )
                 db.add(
                     SuperAdmin(
                         id=str(uuid.uuid4()),
@@ -259,41 +268,8 @@ async def _bootstrap_multidepartment_data() -> None:
                 await db.commit()
                 log.info("Created initial super admin user: username=%s", uname)
 
-            dept = (await db.execute(select(Department).order_by(Department.created_at.asc()))).scalars().first()
-            if not dept:
-                new_dept_id = str(uuid.uuid4())
-                dept = Department(id=new_dept_id, name="Default")
-                db.add(dept)
-                await db.flush()
-                db.add(
-                    DepartmentConfig(
-                        id=str(uuid.uuid4()),
-                        department_id=new_dept_id,
-                    )
-                )
-                db.add(
-                    DepartmentCredentials(
-                        id=str(uuid.uuid4()),
-                        department_id=new_dept_id,
-                        username="default_dept",
-                        password_hash=hash_password("changeme"),
-                    )
-                )
-                db.add(
-                    NotificationSettings(
-                        id=str(uuid.uuid4()),
-                        department_id=new_dept_id,
-                        eod_time="18:00",
-                        enabled=False,
-                        scheduler_interval_seconds=300,
-                    )
-                )
-                await db.commit()
-                log.info(
-                    "Created default department: id=%s — shared login username=default_dept password=changeme (change immediately).",
-                    new_dept_id,
-                )
-
+            # No default department is created: departments (and their logins) are created by the
+            # super admin from the admin panel. Legacy rows are only migrated when one already exists.
             dept = (await db.execute(select(Department).order_by(Department.created_at.asc()))).scalars().first()
             if not dept:
                 return
@@ -340,6 +316,9 @@ async def _bootstrap_multidepartment_data() -> None:
                 )
 
             await db.commit()
+        except ConfigError:
+            await db.rollback()
+            raise
         except Exception:
             await db.rollback()
             log.exception("Multi-department bootstrap failed")
