@@ -91,6 +91,11 @@ class LocalStorage:
             return []
         items: list[dict] = []
         for entry in sorted(folder_root.iterdir(), key=lambda p: p.name.lower()):
+            # Checked before is_file()/stat(), both of which follow symlinks: a symlink
+            # planted here (an SFTP user has write access to intake) must never be listed
+            # or processed, since its target's metadata would otherwise leak.
+            if entry.is_symlink():
+                continue
             if not entry.is_file():
                 continue
             try:
