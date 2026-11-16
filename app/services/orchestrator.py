@@ -129,19 +129,28 @@ class Orchestrator:
         except Exception as exc:
             await self._set_status(document, DocumentStatus.FAILED)
             logger.exception("Pipeline failed: document_id=%s", document.id)
-            root = exc
-            while getattr(root, "__cause__", None) is not None:
-                root = root.__cause__
-            root_reason = str(root) or str(exc) or "Document processing failed."
-            error_code = AdobeClient.extract_error_code(root_reason)
-            # root_reason can include server-side details (e.g. a filesystem path) when it
-            # isn't a recognized Adobe error code — log the full detail, but never return it
-            # to the client.
-            client_message = (
-                error_code if error_code != "ADOBE_API_ERROR"
-                else "Document processing failed. See the server log for details."
-            )
-            self._log_error(original_name=original_name, failed_step=failed_step, error=root_reason)
+            if isinstance(exc, OrchestratorError) and exc.__cause__ is None:
+                # Raised directly by our own code above (e.g. the precheck failure at
+                # "raise OrchestratorError(message)"), not wrapping some other exception.
+                # Its message is already one of the short, fixed, user-safe strings in
+                # PRECHECK_MESSAGES or similar — never a raw path or internal detail — so
+                # it's safe to return to the client as-is, unlike the branch below.
+                client_message = str(exc) or "Document processing failed."
+                self._log_error(original_name=original_name, failed_step=failed_step, error=client_message)
+            else:
+                root = exc
+                while getattr(root, "__cause__", None) is not None:
+                    root = root.__cause__
+                root_reason = str(root) or str(exc) or "Document processing failed."
+                error_code = AdobeClient.extract_error_code(root_reason)
+                # root_reason can include server-side details (e.g. a filesystem path) when
+                # it isn't a recognized Adobe error code — log the full detail, but never
+                # return it to the client.
+                client_message = (
+                    error_code if error_code != "ADOBE_API_ERROR"
+                    else "Document processing failed. See the server log for details."
+                )
+                self._log_error(original_name=original_name, failed_step=failed_step, error=root_reason)
             err = OrchestratorError(client_message)
             setattr(err, "failed_step", failed_step)
             setattr(err, "failure_reason", client_message)
