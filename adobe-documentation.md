@@ -451,6 +451,12 @@ a minimal diff:
 - **A deleted department's existing JWTs stay valid** until they naturally
   expire (see `JWT_EXPIRE_MINUTES`) — deleting a department only makes its
   API calls start 404ing, it doesn't revoke tokens already issued.
+- **Dependency notes**: `requests` is held at `~=2.32.3` because
+  `pdfservices-sdk` 4.2.0 requires it, not because this codebase calls it
+  directly. `pypdf`'s one remaining advisory (as of the versions pinned in
+  `requirements.txt`) affects only direct calls to `extract_zipped_paths`,
+  which nothing in this codebase calls (checked: no matches anywhere in the
+  repo).
 
 ### Server test checklist
 
