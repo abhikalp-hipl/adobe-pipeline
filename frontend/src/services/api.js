@@ -94,14 +94,13 @@ api.interceptors.response.use(
     const looksLikeMsFailure =
       status === 401 || status === 502 ||
       (typeof detailText === "string" && /microsoft|onedrive|graph|token/i.test(detailText));
-    if (looksLikeMsFailure && isMicrosoftDependentRequest(url) && typeof window !== "undefined") {
+    // Only onedrive mode has a Microsoft connection to lose. In server mode (or before
+    // GET /config has resolved) these same paths can only 401/502 for an expired session
+    // or a real storage failure, never a disconnected Microsoft account.
+    const isOnedrive = getCachedAppConfig()?.storage_backend === "onedrive";
+    if (isOnedrive && looksLikeMsFailure && isMicrosoftDependentRequest(url) && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent(MICROSOFT_CONNECTION_LOST_EVENT));
-    } else if (
-      status === 401 &&
-      !isMicrosoftDependentRequest(url) &&
-      !isAuthExemptRequest(url) &&
-      typeof window !== "undefined"
-    ) {
+    } else if (status === 401 && !isAuthExemptRequest(url) && typeof window !== "undefined") {
       // Our own session JWT is invalid or expired: clear it and send the user back to login.
       localStorage.removeItem(TOKEN_KEY);
       if (window.location.pathname !== "/login") {
