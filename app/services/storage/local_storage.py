@@ -1,3 +1,4 @@
+import logging
 import mimetypes
 import os
 import shutil
@@ -10,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.services.storage.onedrive import OneDriveError, OneDriveNotFoundError
 from app.services.storage.validation import StoragePathError, sanitize_filename, validate_folder_name
+
+logger = logging.getLogger(__name__)
 
 
 class LocalStorage:
@@ -68,20 +71,28 @@ class LocalStorage:
         # without being in every other department folder; see the deployment doc for the
         # chgrp/chmod commands needed to actually grant that group access.
         specs = (
-            (intake_folder, 0o2770),
-            (processed_folder, 0o750),
-            (output_success_folder, 0o750),
-            (output_failure_folder, 0o750),
+            ("intake", intake_folder, 0o2770),
+            ("processed", processed_folder, 0o750),
+            ("output_success", output_success_folder, 0o750),
+            ("output_failure", output_failure_folder, 0o750),
         )
-        for folder_name, leaf_mode in specs:
+        for folder_key, folder_name, leaf_mode in specs:
             if not folder_name:
                 continue
             try:
                 safe_folder = validate_folder_name(folder_name)
-            except StoragePathError:
+            except StoragePathError as exc:
+                logger.warning(
+                    "Skipping %s folder for department_id=%s: invalid folder name %r (%s)",
+                    folder_key, self.department_id, folder_name, exc,
+                )
                 continue
             path = (self._dept_root / safe_folder).resolve()
             if not path.is_relative_to(self._dept_root):
+                logger.warning(
+                    "Skipping %s folder for department_id=%s: %r escapes the department's storage root",
+                    folder_key, self.department_id, folder_name,
+                )
                 continue
             self._mkdir_with_mode(path, leaf_mode)
 
