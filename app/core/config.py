@@ -107,6 +107,10 @@ def _env_missing(*names: str) -> list[str]:
     return [name for name in names if not (os.getenv(name) or "").strip()]
 
 
+def _looks_like_localhost(url: str) -> bool:
+    return "localhost" in url or "127.0.0.1" in url
+
+
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
 
@@ -166,6 +170,27 @@ def validate_settings() -> None:
         ms_missing = _env_missing("MS_CLIENT_ID", "MS_CLIENT_SECRET")
         if ms_missing:
             problems.append(f"Missing Microsoft settings (required for onedrive storage): {', '.join(ms_missing)}.")
+
+    # COOKIE_SECURE=true is the signal that this is meant to be a real deployment, not
+    # local dev — in which case a URL still pointing at localhost/127.0.0.1 is almost
+    # certainly a forgotten override, not a deliberate choice. Local dev is unaffected:
+    # it runs with COOKIE_SECURE=false, which skips this entirely.
+    if settings.COOKIE_SECURE:
+        for name, value in (
+            ("FRONTEND_DASHBOARD_URL", settings.FRONTEND_DASHBOARD_URL),
+            ("FRONTEND_ADMIN_URL", settings.FRONTEND_ADMIN_URL),
+        ):
+            if _looks_like_localhost(value):
+                problems.append(
+                    f"{name} is still '{value}' (a localhost default) while COOKIE_SECURE=true. "
+                    "Set it to your real hostname, or set COOKIE_SECURE=false for local dev."
+                )
+        if settings.STORAGE_BACKEND == "onedrive" and _looks_like_localhost(settings.MS_REDIRECT_URI):
+            problems.append(
+                f"MS_REDIRECT_URI is still '{settings.MS_REDIRECT_URI}' (a localhost default) while "
+                "COOKIE_SECURE=true. Set it to your real hostname's callback URL, or set "
+                "COOKIE_SECURE=false for local dev."
+            )
 
     if problems:
         raise ConfigError(
