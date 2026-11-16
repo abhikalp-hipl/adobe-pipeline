@@ -35,6 +35,12 @@ def _rate_limited(key: str) -> bool:
     now = time.monotonic()
     cutoff = now - _LOGIN_WINDOW_SECONDS
     with _login_lock:
+        # Opportunistic prune: drop any key whose attempts are all stale, so this
+        # dict doesn't grow for as long as the process lives. attempts[-1] is the
+        # most recent one (the list is append-only in increasing time order).
+        for stale_key in [k for k, a in _login_attempts.items() if not a or a[-1] <= cutoff]:
+            del _login_attempts[stale_key]
+
         attempts = [t for t in _login_attempts[key] if t > cutoff]
         attempts.append(now)
         _login_attempts[key] = attempts
@@ -59,6 +65,15 @@ async def app_login(
 ) -> AppLoginResponse:
     username = payload.username.strip()
     password = payload.password
+    # request.client.host is the TCP peer, not the browser, when nginx sits in front.
+    # We deliberately do NOT read X-Forwarded-For ourselves here — an app that trusts
+    # a client-supplied header directly can be tricked into rate-limiting the wrong
+    # key. Behind nginx, run uvicorn with --proxy-headers --forwarded-allow-ips=<nginx's
+    # address> instead: that rewrites request.client to the real client IP, but only
+    # when the connecting peer (nginx) is in the trusted list, so request.client.host
+    # stays correct here either way. Without that flag (or without nginx forwarding
+    # X-Forwarded-For at all) every client shares nginx's address, and one attacker can
+    # rate-limit out a shared username for everyone — see the deployment doc.
     client_ip = request.client.host if request.client else "unknown"
 
     if _rate_limited(f"{client_ip}:{username.lower()}"):
