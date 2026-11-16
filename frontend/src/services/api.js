@@ -2,7 +2,21 @@ import axios from "axios";
 
 const TOKEN_KEY = "app_jwt";
 
-export const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:8000";
+const _viteApiBase = import.meta.env.VITE_API_BASE;
+if (import.meta.env.PROD && !_viteApiBase) {
+  // VITE_API_BASE is read only at build time (see frontend/.env.example). Falling back
+  // silently here would mean every API call in this production build goes to
+  // http://localhost:8000 on each VISITOR's own machine, not the server — rebuild with
+  // VITE_API_BASE=https://<hostname> npm run build instead.
+  // eslint-disable-next-line no-console
+  console.error(
+    "VITE_API_BASE was not set when this production build was built. API calls will " +
+      "incorrectly target http://localhost:8000 on this browser's own machine. " +
+      "Rebuild with VITE_API_BASE=https://<hostname> npm run build."
+  );
+}
+
+export const API_BASE = _viteApiBase || "http://localhost:8000";
 
 const api = axios.create({
   baseURL: API_BASE,
