@@ -45,13 +45,18 @@ def _int_from_env(name: str, default: int) -> int:
         return default
 
 
+def _storage_backend_from_env() -> str:
+    # STORAGE_PROVIDER is the old name for STORAGE_BACKEND; kept as an alias for one release.
+    return (_str_from_env("STORAGE_BACKEND", "") or _str_from_env("STORAGE_PROVIDER", "") or "onedrive").lower()
+
+
 @dataclass(frozen=True)
 class Settings:
     SCHEDULER_INTERVAL_SECONDS: int = _int_from_env("SCHEDULER_INTERVAL_SECONDS", 300)
     MAX_FILES_PER_CYCLE: int = _int_from_env("MAX_FILES_PER_CYCLE", 2)
     MAX_CYCLES_PER_RUN: int = _int_from_env("MAX_CYCLES_PER_RUN", 20)
     PROCESSING_DELAY_SECONDS: int = _int_from_env("PROCESSING_DELAY_SECONDS", 5)
-    STORAGE_PROVIDER: str = _str_from_env("STORAGE_PROVIDER", "local").lower()
+    STORAGE_BACKEND: str = _storage_backend_from_env()
     MS_CLIENT_ID: str = _str_from_env("MS_CLIENT_ID", "")
     MS_CLIENT_SECRET: str = _str_from_env("MS_CLIENT_SECRET", "")
     MS_TENANT_ID: str = _str_from_env("MS_TENANT_ID", "")
@@ -73,6 +78,11 @@ class Settings:
     ENABLE_DOCS: bool = _bool_from_env("ENABLE_DOCS", False)
     # Secure flag for the OAuth cookies. Set COOKIE_SECURE=false only for plain-http local dev.
     COOKIE_SECURE: bool = _bool_from_env("COOKIE_SECURE", True)
+
+    @property
+    def STORAGE_PROVIDER(self) -> str:
+        """Alias of STORAGE_BACKEND (old name), kept for one release."""
+        return self.STORAGE_BACKEND
 
     @property
     def cors_origins(self) -> list[str]:
@@ -110,7 +120,10 @@ def validate_settings() -> None:
     if smtp_missing:
         problems.append(f"Missing SMTP settings: {', '.join(smtp_missing)}.")
 
-    if settings.STORAGE_PROVIDER == "onedrive":
+    if settings.STORAGE_BACKEND == "server":
+        problems.append("STORAGE_BACKEND=server is not implemented yet; use STORAGE_BACKEND=onedrive.")
+
+    if settings.STORAGE_BACKEND == "onedrive":
         ms_missing = _env_missing("MS_CLIENT_ID", "MS_CLIENT_SECRET")
         if ms_missing:
             problems.append(f"Missing Microsoft settings (required for onedrive storage): {', '.join(ms_missing)}.")
@@ -120,7 +133,8 @@ def validate_settings() -> None:
             f"Invalid configuration (env file: {ENV_FILE}):\n  - " + "\n  - ".join(problems)
         )
 
-if settings.STORAGE_PROVIDER != "onedrive":
+if settings.STORAGE_BACKEND not in ("onedrive", "server"):
     raise ValueError(
-        "Invalid STORAGE_PROVIDER configuration. This deployment requires STORAGE_PROVIDER=onedrive."
+        f"Invalid STORAGE_BACKEND '{settings.STORAGE_BACKEND}'. Use 'onedrive' or 'server' "
+        "(STORAGE_PROVIDER is accepted as an alias)."
     )

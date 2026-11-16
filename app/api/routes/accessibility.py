@@ -13,10 +13,11 @@ from sqlalchemy import select
 from app.db.database import get_db
 from app.db.models import Department
 from app.services.auth.app_auth import CurrentUser, require_dept_user
-from app.services.auth.microsoft_auth import MicrosoftAuthError, MicrosoftAuthService
+from app.services.auth.microsoft_auth import MicrosoftAuthError
 from app.services.pdf.accessibility_xlsx import accessibility_report_to_xlsx_bytes
 from app.services.pdf.locator import build_accessibility_export_rows, enrich_report
-from app.services.storage.onedrive import OneDriveClient, OneDriveError, OneDriveNotFoundError
+from app.services.storage import get_storage
+from app.services.storage.onedrive import OneDriveError, OneDriveNotFoundError
 
 router = APIRouter(tags=["accessibility"])
 logger = logging.getLogger(__name__)
@@ -62,16 +63,12 @@ async def _load_json_report_and_stage_pdf(
     db: AsyncSession,
     department_id: str,
 ) -> tuple[dict[str, Any], Path]:
-    auth_service = MicrosoftAuthService()
-    onedrive_client = OneDriveClient()
+    storage = get_storage(department_id, db=db)
     try:
-        access_token = await auth_service.get_valid_token_for_dept(db, department_id)
+        pdf_bytes = await storage.get_file_content(file_id=pdf_id)
+        json_bytes = await storage.get_file_content(file_id=json_id)
     except MicrosoftAuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-
-    try:
-        pdf_bytes = await onedrive_client.get_file_content(access_token=access_token, file_id=pdf_id)
-        json_bytes = await onedrive_client.get_file_content(access_token=access_token, file_id=json_id)
     except OneDriveNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="OneDrive file not found.") from exc
     except OneDriveError as exc:

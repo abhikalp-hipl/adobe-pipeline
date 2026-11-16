@@ -36,6 +36,7 @@ from app.services.email_service import EmailServiceError, send_email
 from app.services.pdf.accessibility_xlsx import stamp_department_metadata
 from app.services.email_templates import build_eod_summary_email, build_pipeline_email
 from app.services.orchestrator import Orchestrator, OrchestratorError
+from app.services.storage import get_storage
 from app.services.storage.onedrive import (
     INTAKE_FOLDER,
     PROCESSED_FOLDER,
@@ -44,7 +45,6 @@ from app.services.storage.onedrive import (
     OneDriveClient,
     OneDriveError,
     OneDriveNotFoundError,
-    ensure_pipeline_folders,
 )
 
 logger = logging.getLogger(__name__)
@@ -909,12 +909,14 @@ class Scheduler:
             processed_folder = cfg.processed_folder
             output_success_folder = cfg.output_success_folder
             output_failure_folder = cfg.output_failure_folder
-            access_token = await self.auth_service.get_valid_token_for_dept(db, department_id)
+
+        storage = get_storage(department_id)
+        # Fail early (MicrosoftAuthError) if the department has no usable Microsoft connection.
+        await storage.ensure_access()
 
         if department_id not in self._ensured_dept_folders:
             try:
-                await ensure_pipeline_folders(
-                    access_token,
+                await storage.ensure_pipeline_folders(
                     intake_folder=intake_folder,
                     processed_folder=processed_folder,
                     output_success_folder=output_success_folder,
@@ -924,14 +926,8 @@ class Scheduler:
             except Exception:
                 logger.exception("Failed to ensure required OneDrive pipeline folders before intake processing.")
 
-        async with SessionLocal() as db:
-            access_token = await self.auth_service.get_valid_token_for_dept(db, department_id)
-
         try:
-            all_files = await self.onedrive_client.list_files(
-                access_token=access_token,
-                folder_path=intake_folder,
-            )
+            all_files = await storage.list_files(folder_path=intake_folder)
         except (OneDriveError, MicrosoftAuthError):
             logger.exception("Scheduler failed to list OneDrive intake folder: folder=%s", intake_folder)
             raise
@@ -995,15 +991,9 @@ class Scheduler:
                 progress=int((index / total_files) * 100),
             )
             try:
-                async with SessionLocal() as db:
-                    dl_token = await self.auth_service.get_valid_token_for_dept(db, department_id)
                 with tempfile.TemporaryDirectory(prefix="onedrive-intake-") as temp_dir:
                     local_path = Path(temp_dir) / f"{file_id}_{filename}"
-                    await self.onedrive_client.download_file(
-                        access_token=dl_token,
-                        file_id=file_id,
-                        local_path=local_path,
-                    )
+                    await storage.download_file(file_id=file_id, local_path=local_path)
                     logger.info("File fetched from OneDrive: file_id=%s filename=%s local_path=%s", file_id, filename, local_path)
                     result = await self._register_and_trigger_onedrive(
                         file_path=local_path,
@@ -1246,11 +1236,12 @@ class Scheduler:
                     original_filename,
                 )
 
-                access_token = await self.auth_service.get_valid_token_for_dept(db, department_id)
+                storage = get_storage(department_id, db=db)
+                # Fail early (MicrosoftAuthError) before spending Adobe quota if OneDrive is not usable.
+                await storage.ensure_access()
                 orchestrator = Orchestrator(db=db)
                 result = await orchestrator.process_document(document_id=document.id, input_path=file_path)
-                await self.onedrive_client.move_file(
-                    access_token=access_token,
+                await storage.move_file(
                     file_id=source_id,
                     folder_path=processed_folder,
                     filename=original_filename,
@@ -1280,10 +1271,8 @@ class Scheduler:
             except OrchestratorError as exc:
                 logger.exception("Processing failed for OneDrive file: source_id=%s filename=%s", source_id, original_filename)
                 try:
-                    async with SessionLocal() as db_fail:
-                        fail_token = await self.auth_service.get_valid_token_for_dept(db_fail, department_id)
-                    await self.onedrive_client.move_file(
-                        access_token=fail_token,
+                    # Fresh session (no db passed): the request session may be in a failed state here.
+                    await get_storage(department_id).move_file(
                         file_id=source_id,
                         folder_path=output_failure_folder,
                         filename=original_filename,
@@ -1704,25 +1693,15 @@ class Scheduler:
         tagged_path_obj = Path(tagged_pdf_path)
         report_path_obj = Path(report_path)
         department_name = await Scheduler._get_department_name(department_id)
-        async with SessionLocal() as db:
-            if department_id:
-                access_token = await self.auth_service.get_valid_token_for_dept(db, department_id)
-            else:
-                access_token = await self.auth_service.get_valid_access_token(db=db)
-        await self.onedrive_client.upload_file(
-            access_token=access_token,
+        # No department_id -> the storage falls back to the latest connected token (legacy behaviour).
+        storage = get_storage(department_id)
+        await storage.upload_file(
             local_path=tagged_path_obj,
             folder_path=target_folder,
             filename=tagged_path_obj.name,
         )
         logger.info("Upload success to OneDrive: local=%s target_folder=%s", tagged_path_obj, target_folder)
-        async with SessionLocal() as db:
-            if department_id:
-                access_token = await self.auth_service.get_valid_token_for_dept(db, department_id)
-            else:
-                access_token = await self.auth_service.get_valid_access_token(db=db)
-        await self.onedrive_client.upload_file(
-            access_token=access_token,
+        await storage.upload_file(
             local_path=report_path_obj,
             folder_path=target_folder,
             filename=report_path_obj.name,
@@ -1732,13 +1711,7 @@ class Scheduler:
             autotag_report_obj = Path(autotag_report_path)
             if autotag_report_obj.exists():
                 stamp_department_metadata(autotag_report_obj, department_name)
-                async with SessionLocal() as db:
-                    if department_id:
-                        access_token = await self.auth_service.get_valid_token_for_dept(db, department_id)
-                    else:
-                        access_token = await self.auth_service.get_valid_access_token(db=db)
-                await self.onedrive_client.upload_file(
-                    access_token=access_token,
+                await storage.upload_file(
                     local_path=autotag_report_obj,
                     folder_path=target_folder,
                     filename=autotag_report_obj.name,

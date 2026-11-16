@@ -10,8 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.database import get_db
 from app.db.models import DepartmentConfig, PipelineRun, PipelineRunFile, PipelineRunStatus
 from app.services.auth.app_auth import CurrentUser, require_dept_user
-from app.services.auth.microsoft_auth import MicrosoftAuthError, MicrosoftAuthService
-from app.services.storage.onedrive import OneDriveClient, OneDriveError, OneDriveNotFoundError
+from app.services.auth.microsoft_auth import MicrosoftAuthError
+from app.services.storage import get_storage
+from app.services.storage.onedrive import OneDriveError, OneDriveNotFoundError
 
 router = APIRouter(tags=["runs"])
 
@@ -363,13 +364,11 @@ def _derive_output_stem(file_name: str) -> str:
 
 
 async def _build_output_catalog(db: AsyncSession, department_id: str) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
-    auth_service = MicrosoftAuthService()
-    onedrive_client = OneDriveClient()
+    storage = get_storage(department_id, db=db)
     cfg = (await db.execute(select(DepartmentConfig).where(DepartmentConfig.department_id == department_id))).scalars().first()
     output_folder = cfg.output_success_folder if cfg else "AdobePipeline/output/success"
     try:
-        access_token = await auth_service.get_valid_token_for_dept(db, department_id)
-        files = await onedrive_client.list_files(access_token=access_token, folder_path=output_folder)
+        files = await storage.list_files(folder_path=output_folder)
         lookup = {item.get("name", ""): item.get("id", "") for item in files if item.get("name") and item.get("id")}
         grouped: dict[str, dict[str, str]] = {}
         for item in files:
@@ -417,10 +416,8 @@ async def _read_accessibility_counts(json_file_id: str, department_id: str) -> d
         return {"passed": 0, "failed": 0, "manual": 0}
     async for db in get_db():
         try:
-            auth_service = MicrosoftAuthService()
-            onedrive_client = OneDriveClient()
-            access_token = await auth_service.get_valid_token_for_dept(db, department_id)
-            content = await onedrive_client.get_file_content(access_token=access_token, file_id=json_file_id)
+            storage = get_storage(department_id, db=db)
+            content = await storage.get_file_content(file_id=json_file_id)
             payload = json.loads(content.decode("utf-8"))
             summary = payload.get("Summary") if isinstance(payload, dict) else {}
             return {

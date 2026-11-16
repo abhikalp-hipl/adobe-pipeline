@@ -10,8 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.database import get_db
 from app.db.models import DepartmentConfig
 from app.services.auth.app_auth import CurrentUser, require_dept_user
-from app.services.auth.microsoft_auth import MicrosoftAuthError, MicrosoftAuthService
-from app.services.storage.onedrive import OneDriveClient, OneDriveError, OneDriveNotFoundError
+from app.services.auth.microsoft_auth import MicrosoftAuthError
+from app.services.storage import get_storage
+from app.services.storage.onedrive import OneDriveError, OneDriveNotFoundError
 
 router = APIRouter(tags=["files"])
 logger = logging.getLogger(__name__)
@@ -48,11 +49,9 @@ async def list_files(
     folder_map = await _folder_map(db, user.department_id)
     folder_path = _resolve_folder(folder_map, folder)
     logger.info("Files API listing OneDrive folder: folder=%s mapped_path=%s", folder, folder_path)
-    auth_service = MicrosoftAuthService()
-    onedrive_client = OneDriveClient()
+    storage = get_storage(user.department_id, db=db)
     try:
-        access_token = await auth_service.get_valid_token_for_dept(db, user.department_id)
-        files = await onedrive_client.list_files(access_token=access_token, folder_path=folder_path)
+        files = await storage.list_files(folder_path=folder_path)
     except MicrosoftAuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
     except OneDriveNotFoundError:
@@ -82,14 +81,12 @@ async def get_file_content(
     file_id: str = Query(..., alias="id"),
     db: AsyncSession = Depends(get_db),
 ):
-    auth_service = MicrosoftAuthService()
-    onedrive_client = OneDriveClient()
+    storage = get_storage(user.department_id, db=db)
     try:
-        access_token = await auth_service.get_valid_token_for_dept(db, user.department_id)
-        metadata = await onedrive_client.get_item_metadata(access_token=access_token, file_id=file_id)
+        metadata = await storage.get_item_metadata(file_id=file_id)
         mime_type = metadata.get("file", {}).get("mimeType", "application/octet-stream")
         filename = metadata.get("name", "download")
-        content_content = await onedrive_client.get_file_content(access_token=access_token, file_id=file_id)
+        content_content = await storage.get_file_content(file_id=file_id)
     except MicrosoftAuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
     except OneDriveNotFoundError as exc:
@@ -113,11 +110,9 @@ async def get_file_preview_pdf(
     file_id: str = Query(..., alias="id"),
     db: AsyncSession = Depends(get_db),
 ):
-    auth_service = MicrosoftAuthService()
-    onedrive_client = OneDriveClient()
+    storage = get_storage(user.department_id, db=db)
     try:
-        access_token = await auth_service.get_valid_token_for_dept(db, user.department_id)
-        metadata = await onedrive_client.get_item_metadata(access_token=access_token, file_id=file_id)
+        metadata = await storage.get_item_metadata(file_id=file_id)
         filename = metadata.get("name", "document")
         mime_type = metadata.get("file", {}).get("mimeType", "application/octet-stream")
         lower_name = filename.lower()
@@ -130,7 +125,7 @@ async def get_file_preview_pdf(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Preview PDF conversion supports DOC and DOCX only.",
             )
-        pdf_content = await onedrive_client.get_file_content_as_pdf(access_token=access_token, file_id=file_id)
+        pdf_content = await storage.get_file_content_as_pdf(file_id=file_id)
     except MicrosoftAuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
     except OneDriveNotFoundError as exc:
