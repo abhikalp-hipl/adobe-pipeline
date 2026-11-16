@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import ssl
 from email import encoders
 from email.mime.base import MIMEBase
@@ -10,6 +11,19 @@ import aiosmtplib
 import certifi
 
 logger = logging.getLogger(__name__)
+
+# Subject and attachment filenames can trace back to a department name or an
+# uploaded/intake filename, neither of which is restricted enough to rule out
+# CR/LF (header injection — a raw \r\n could inject extra headers like Bcc) or
+# an unreasonably long value. Strip and cap both before they reach a header.
+_HEADER_UNSAFE_RE = re.compile(r"[\r\n]+")
+_MAX_SUBJECT_LENGTH = 255
+_MAX_FILENAME_LENGTH = 255
+
+
+def _sanitize_header_value(value: str, *, max_length: int) -> str:
+    cleaned = _HEADER_UNSAFE_RE.sub(" ", str(value or "")).strip()
+    return cleaned[:max_length]
 
 
 class EmailServiceError(Exception):
@@ -72,7 +86,7 @@ async def send_email(
     insecure_tls = os.getenv("SMTP_TLS_INSECURE", "").strip().lower() in {"1", "true", "yes", "y"}
 
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
+    msg["Subject"] = _sanitize_header_value(subject, max_length=_MAX_SUBJECT_LENGTH)
     msg["From"] = email_from
     msg["To"] = to_email
 
@@ -83,7 +97,8 @@ async def send_email(
         attachment = MIMEBase(main_type or "application", sub_type or "octet-stream")
         attachment.set_payload(content_bytes)
         encoders.encode_base64(attachment)
-        attachment.add_header("Content-Disposition", f'attachment; filename="{filename}"')
+        safe_filename = _sanitize_header_value(filename, max_length=_MAX_FILENAME_LENGTH).replace('"', "") or "attachment"
+        attachment.add_header("Content-Disposition", f'attachment; filename="{safe_filename}"')
         msg.attach(attachment)
 
     try:
