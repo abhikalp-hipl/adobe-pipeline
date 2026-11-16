@@ -8,12 +8,18 @@ escape ``STORAGE_ROOT`` regardless of when the config row was written).
 import re
 from pathlib import Path
 
-_SEGMENT_RE = re.compile(r"^[A-Za-z0-9 _.()\-]+$")
+# Blocklist, not an ASCII allow-list: real OneDrive folder names routinely contain
+# Unicode letters, apostrophes and "&", none of which are path-dangerous. What's
+# actually forbidden is a small, fixed set: characters Windows/NTFS reject outright,
+# control characters, and the path-structural characters (/, \, drive letters, "..").
+_FORBIDDEN_CHARS = set('<>:"|?*')
 _RESERVED_WINDOWS_STEMS = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
+_MAX_SEGMENT_LENGTH = 255
+_MAX_FOLDER_LENGTH = 500
 
 
 class StoragePathError(ValueError):
@@ -23,32 +29,45 @@ class StoragePathError(ValueError):
     """
 
 
+def _has_control_chars(segment: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in segment)
+
+
 def validate_folder_name(name: str) -> str:
     """Validate a department-configured storage folder name.
 
-    Accepts "/"-separated relative segments (e.g. ``"AdobePipeline/intake"``).
-    Rejects absolute paths, drive letters, backslashes, and "." / ".." / empty
-    segments or anything outside a conservative allow-listed character set.
-    Returns the name, unchanged but for stripped whitespace.
+    Accepts "/"-separated relative segments (e.g. ``"AdobePipeline/intake"``)
+    containing any Unicode letters, spaces, or "&'()-_." — real OneDrive folder
+    names are not restricted to ASCII. Rejects only what is actually
+    path-dangerous: absolute paths, drive letters, backslashes, "." / ".." /
+    empty segments, control characters (including NUL), and the characters
+    Windows/NTFS forbid outright (``< > : " | ? *``). Returns the name,
+    unchanged but for stripped whitespace.
     """
     candidate = (name or "").strip()
     if not candidate:
         raise StoragePathError("Folder name must not be empty.")
+    if len(candidate) > _MAX_FOLDER_LENGTH:
+        raise StoragePathError(f"Folder name is too long (max {_MAX_FOLDER_LENGTH} characters): {name!r}")
     if "\\" in candidate:
         raise StoragePathError(f"Folder name must use '/' as a separator, not '\\\\': {name!r}")
-    if candidate.startswith("/"):
-        raise StoragePathError(f"Folder name must be relative, not absolute: {name!r}")
+    if candidate.startswith("/") or candidate.endswith("/"):
+        raise StoragePathError(f"Folder name must not start or end with '/': {name!r}")
     if re.match(r"^[A-Za-z]:", candidate):
         raise StoragePathError(f"Folder name must not include a drive letter: {name!r}")
 
     clean_segments: list[str] = []
     for segment in candidate.split("/"):
-        if segment in ("", ".", ".."):
+        if not segment.strip() or segment in (".", ".."):
             raise StoragePathError(f"Folder name must not contain '.', '..' or empty segments: {name!r}")
-        if not _SEGMENT_RE.match(segment):
+        if len(segment) > _MAX_SEGMENT_LENGTH:
+            raise StoragePathError(f"Folder name segment is too long (max {_MAX_SEGMENT_LENGTH} characters): {segment!r}")
+        if _has_control_chars(segment):
+            raise StoragePathError(f"Folder name segment contains control characters: {segment!r}")
+        forbidden = _FORBIDDEN_CHARS.intersection(segment)
+        if forbidden:
             raise StoragePathError(
-                f"Folder name segment contains unsupported characters: {segment!r} "
-                "(allowed: letters, digits, space, '_', '.', '-', '(', ')')"
+                f"Folder name segment contains forbidden characters {sorted(forbidden)!r}: {segment!r}"
             )
         clean_segments.append(segment)
     return "/".join(clean_segments)
