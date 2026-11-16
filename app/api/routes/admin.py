@@ -63,7 +63,7 @@ class DepartmentConfigPayload(BaseModel):
 class DepartmentCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=256)
     username: str = Field(min_length=2, max_length=128)
-    password: str = Field(min_length=6, max_length=256)
+    password: str = Field(min_length=10, max_length=256)
     distribution_emails: list[str] = Field(default_factory=list)
     admin_email: str | None = Field(default=None, max_length=320)
     config: DepartmentConfigPayload
@@ -72,7 +72,9 @@ class DepartmentCreateRequest(BaseModel):
 class DepartmentUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=256)
     username: str | None = Field(default=None, min_length=2, max_length=128)
-    password: str | None = Field(default=None, min_length=6, max_length=256)
+    # Optional: leaving it unset keeps the existing password unchanged, so this only
+    # enforces the length when a password is actually being created or changed.
+    password: str | None = Field(default=None, min_length=10, max_length=256)
     distribution_emails: list[str] | None = None
     admin_email: str | None = Field(default=None, max_length=320)
     config: DepartmentConfigPayload | None = None
