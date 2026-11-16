@@ -287,9 +287,6 @@ export const getFileContentArrayBuffer = async (id) => {
   return response.data;
 };
 
-/** Direct URL (no JWT) — do not use in iframes; use fetchAuthenticatedFileBlobUrl instead. */
-export const getFileUrl = (id) => `${api.defaults.baseURL}/file-content?id=${encodeURIComponent(id)}`;
-
 export const revokeObjectUrl = (url) => {
   if (url && String(url).startsWith("blob:")) {
     URL.revokeObjectURL(url);
@@ -352,19 +349,9 @@ export const deleteEmailGroup = async (id) => {
   await api.delete(`/email-group/${encodeURIComponent(id)}`);
 };
 
-export const getRuns = async () => {
-  const response = await api.get("/runs");
-  return response.data || [];
-};
-
 export const getRunFiles = async (runId) => {
   const response = await api.get(`/runs/${encodeURIComponent(runId)}/files`);
   return response.data || [];
-};
-
-export const getRunDetails = async (runId) => {
-  const response = await api.get(`/runs/${encodeURIComponent(runId)}`);
-  return response.data;
 };
 
 /**
