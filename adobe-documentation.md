@@ -76,7 +76,7 @@ npm install
 From the project root (with the venv active and `.env` configured):
 
 ```bash
-# API — http://localhost:8000  (docs at /docs)
+# API — http://localhost:8000  (interactive docs at /docs only if ENABLE_DOCS=true; off by default)
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 # Frontend — http://localhost:5173
@@ -87,9 +87,26 @@ npm run dev
 1. Open `http://localhost:5173/login`.
 2. Sign in as super admin — username defaults to `admin` (`SUPER_ADMIN_USERNAME`);
    there is no default password, it must be set via `SUPER_ADMIN_PASSWORD`.
-3. Create a department in `/admin`, then connect Microsoft OAuth for that department.
-4. Sign in as the department user, confirm OneDrive folders under `AdobePipeline/`, and place files in `intake`.
-5. Wait for the scheduler interval or trigger a run from the dashboard.
+3. Create a department in `/admin`.
+
+The rest depends on `STORAGE_BACKEND`:
+
+**OneDrive mode** (`STORAGE_BACKEND=onedrive`, the default):
+
+4. From `/admin`, connect Microsoft OAuth for the department.
+5. Sign in as the department user, confirm OneDrive folders under `AdobePipeline/`, and place files in `intake`.
+6. Wait for the scheduler interval or trigger a run from the dashboard.
+
+**Server mode** (`STORAGE_BACKEND=server`, see
+[Production / server deployment](#production--server-deployment) for the
+full `STORAGE_ROOT`/SFTP setup):
+
+4. Sign in as the department user — there's no Microsoft "Connect" step; the
+   admin panel and dashboard hide all of that UI in this mode.
+5. Either click "Upload" in the dashboard and choose a file, or have it
+   dropped into `STORAGE_ROOT/<department_id>/<intake_folder>` over SFTP.
+6. Wait for `INTAKE_STABLE_SECONDS` plus the scheduler interval, or trigger
+   a run from the dashboard once the file has stopped changing.
 
 
 ## Environment Variables
