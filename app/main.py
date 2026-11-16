@@ -50,11 +50,13 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    validate_settings()
+    # Configured before validate_settings() so its SMTP_TLS_INSECURE warning (and
+    # anything else it logs) uses this format instead of Python's bare fallback.
     logging.basicConfig(
         level=app_settings.LOG_LEVEL,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    validate_settings()
     logging.getLogger(__name__).info("Application startup: initializing database metadata")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)

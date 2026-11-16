@@ -1,8 +1,11 @@
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # Resolve .env from an absolute path (project root, or ENV_FILE) so settings never
 # depend on the process working directory.
@@ -133,6 +136,15 @@ def validate_settings() -> None:
     smtp_missing = _env_missing("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "EMAIL_FROM")
     if smtp_missing:
         problems.append(f"Missing SMTP settings: {', '.join(smtp_missing)}.")
+
+    if (os.getenv("SMTP_TLS_INSECURE") or "").strip().lower() in {"1", "true", "yes", "y"}:
+        logger.warning(
+            "=" * 70 + "\n"
+            "SMTP_TLS_INSECURE is enabled: SMTP certificate verification is OFF.\n"
+            "Email to your SMTP server can be intercepted or tampered with.\n"
+            "Never enable this in production; unset SMTP_TLS_INSECURE instead.\n"
+            + "=" * 70
+        )
 
     if settings.STORAGE_BACKEND == "server":
         if not settings.STORAGE_ROOT:
