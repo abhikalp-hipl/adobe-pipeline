@@ -10,7 +10,6 @@ from app.api.routes.admin import router as admin_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.department import router as department_router
 from app.api.routes.dept_auth import router as dept_auth_router
-from app.api.routes.documents import router as documents_router
 from app.api.routes.email_group import router as email_group_router
 from app.api.routes.files import router as files_router
 from app.api.routes.runs import router as runs_router
@@ -82,7 +81,6 @@ def on_shutdown() -> None:
         scheduler.stop()
 
 
-app.include_router(documents_router)
 app.include_router(scheduler_router)
 app.include_router(dept_auth_router)
 if app_settings.STORAGE_BACKEND == "onedrive":
