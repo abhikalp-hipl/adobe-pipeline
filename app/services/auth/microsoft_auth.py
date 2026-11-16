@@ -193,9 +193,7 @@ class MicrosoftAuthService:
                 response.status_code,
                 response.text,
             )
-            raise MicrosoftAuthError(
-                f"Microsoft token exchange failed with status {response.status_code}: {response.text}"
-            )
+            raise MicrosoftAuthError("Microsoft token exchange failed. See the server log for details.")
 
         payload = response.json()
         access_token = payload.get("access_token")

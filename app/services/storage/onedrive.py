@@ -36,7 +36,7 @@ class OneDriveClient:
         response = await self._request(access_token, "GET", endpoint)
         payload = response.json()
         logger.info("OneDrive list_files response: status=%s endpoint=%s", response.status_code, endpoint)
-        logger.info("OneDrive list_files payload: %s", payload)
+        logger.debug("OneDrive list_files payload: %s", payload)
         if isinstance(payload, dict) and payload.get("error"):
             error_message = payload.get("error", {}).get("message", "Unknown Graph API error.")
             raise OneDriveError(f"OneDrive list_files failed: {error_message}")
@@ -171,9 +171,12 @@ class OneDriveClient:
         if response.status_code == 401:
             raise OneDriveAuthError("Microsoft Graph token is invalid or expired.")
         if response.status_code >= 400:
+            logger.error(
+                "Microsoft Graph request failed: method=%s endpoint=%s status=%s body=%s",
+                method, endpoint, response.status_code, response.text,
+            )
             raise OneDriveError(
-                f"Microsoft Graph request failed: method={method} endpoint={endpoint} "
-                f"status={response.status_code} body={response.text}"
+                f"Microsoft Graph request failed: method={method} endpoint={endpoint} status={response.status_code}"
             )
         return response
 
@@ -262,17 +265,24 @@ async def ensure_folder(path: str, access_token: str, timeout_seconds: int = 30)
                 },
             )
             if create_response.status_code >= 400:
+                logger.error(
+                    "Failed to create OneDrive folder: path=%s status=%s body=%s",
+                    current_path, create_response.status_code, create_response.text,
+                )
                 raise OneDriveError(
-                    "Failed to create OneDrive folder "
-                    f"'{current_path}': status={create_response.status_code} body={create_response.text}"
+                    f"Failed to create OneDrive folder '{current_path}': status={create_response.status_code}"
                 )
             logger.info("Ensured OneDrive folder by creating it: path=%s", current_path)
             continue
 
         if check_response.status_code >= 400:
+            logger.error(
+                "Failed to verify OneDrive folder: path=%s status=%s body=%s",
+                current_path, check_response.status_code, check_response.text,
+            )
             raise OneDriveError(
                 "Failed to verify OneDrive folder "
-                f"'{current_path}': status={check_response.status_code} body={check_response.text}"
+                f"'{current_path}': status={check_response.status_code}"
             )
 
 
