@@ -38,7 +38,7 @@ class Orchestrator:
         if not intake_path.exists():
             await self._set_status(document, DocumentStatus.FAILED)
             logger.error("Step file check failed: missing intake file for document_id=%s path=%s", document.id, intake_path)
-            err = OrchestratorError(f"Input file not found in intake storage: {intake_path}")
+            err = OrchestratorError("Input file not found in intake storage.")
             setattr(err, "failed_step", "fetch")
             raise err
 
@@ -134,11 +134,17 @@ class Orchestrator:
                 root = root.__cause__
             root_reason = str(root) or str(exc) or "Document processing failed."
             error_code = AdobeClient.extract_error_code(root_reason)
-            message = error_code if error_code != "ADOBE_API_ERROR" else root_reason
-            self._log_error(original_name=original_name, failed_step=failed_step, error=message)
-            err = OrchestratorError(message)
+            # root_reason can include server-side details (e.g. a filesystem path) when it
+            # isn't a recognized Adobe error code — log the full detail, but never return it
+            # to the client.
+            client_message = (
+                error_code if error_code != "ADOBE_API_ERROR"
+                else "Document processing failed. See the server log for details."
+            )
+            self._log_error(original_name=original_name, failed_step=failed_step, error=root_reason)
+            err = OrchestratorError(client_message)
             setattr(err, "failed_step", failed_step)
-            setattr(err, "failure_reason", message)
+            setattr(err, "failure_reason", client_message)
             setattr(err, "failed_destination", "")
             raise err from exc
 
