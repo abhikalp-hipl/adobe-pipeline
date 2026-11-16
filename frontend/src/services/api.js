@@ -485,8 +485,16 @@ export const updateDepartmentMe = async (body) => {
   return response.data;
 };
 
-export const getMicrosoftDeptLoginUrl = (departmentId) =>
-  `${API_BASE}/auth/dept/${encodeURIComponent(departmentId)}/login`;
+/**
+ * Begin Microsoft OAuth for a department from the admin panel. Requires the
+ * super admin's Bearer token (the endpoint is authenticated), so this must be
+ * called before opening the popup — the returned URL (Microsoft's own) is
+ * what gets opened, not this one.
+ */
+export const startMicrosoftLoginForDept = async (departmentId) => {
+  const response = await api.get(`/auth/dept/${encodeURIComponent(departmentId)}/login`);
+  return response.data;
+};
 
 export const startMicrosoftLoginForMe = async () => {
   const response = await api.get("/auth/me/microsoft/login");

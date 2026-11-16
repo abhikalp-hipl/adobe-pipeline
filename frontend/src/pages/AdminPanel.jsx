@@ -6,7 +6,7 @@ import {
   extractApiErrorMessage,
   getAdminDepartment,
   getAdminDepartments,
-  getMicrosoftDeptLoginUrl,
+  startMicrosoftLoginForDept,
   getAppJwt,
   parseJwtPayload,
   clearDashboardSessionCache,
@@ -499,12 +499,17 @@ export default function AdminPanel() {
     }
   };
 
-  const connectMicrosoft = (id) => {
-    const url = getMicrosoftDeptLoginUrl(id);
-    const features = "width=520,height=700,menubar=no,toolbar=no,scrollbars=yes,resizable=yes";
-    const w = window.open(url, "microsoft_dept_oauth", features);
-    if (!w || typeof w.closed === "undefined" || w.closed) {
-      window.location.href = url;
+  const connectMicrosoft = async (id) => {
+    try {
+      const { redirect_url: redirectUrl } = await startMicrosoftLoginForDept(id);
+      if (!redirectUrl) throw new Error("No Microsoft sign-in URL returned.");
+      const features = "width=520,height=700,menubar=no,toolbar=no,scrollbars=yes,resizable=yes";
+      const w = window.open(redirectUrl, "microsoft_dept_oauth", features);
+      if (!w || typeof w.closed === "undefined" || w.closed) {
+        window.location.href = redirectUrl;
+      }
+    } catch (err) {
+      setError(extractApiErrorMessage(err, "Could not start Microsoft sign-in."));
     }
   };
 

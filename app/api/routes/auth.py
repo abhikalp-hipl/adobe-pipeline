@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from app.core.config import settings
 from app.db.database import get_db
 from app.db.models import Department
-from app.services.auth.app_auth import CurrentUser, require_dept_user
+from app.services.auth.app_auth import CurrentUser, require_dept_user, require_super_admin
 from app.services.auth.microsoft_auth import MicrosoftAuthError, MicrosoftAuthService
 from app.services.storage.onedrive import ensure_pipeline_folders
 
@@ -94,18 +94,27 @@ def _prepare_dept_oauth(department: Department) -> tuple[str, str]:
     return state, dept_auth_url
 
 
-@router.get("/dept/{department_id}/login")
+@router.get("/dept/{department_id}/login", response_model=MicrosoftLoginUrlResponse)
 async def department_microsoft_login(
     department_id: str,
+    response: Response,
+    admin: Annotated[CurrentUser, Depends(require_super_admin)],
     db: AsyncSession = Depends(get_db),
-) -> RedirectResponse:
+) -> MicrosoftLoginUrlResponse:
+    """Begin Microsoft OAuth for a department, from the admin panel.
+
+    Requires a super admin session. Previously this was a bare, unauthenticated
+    redirect: anyone who knew or guessed a department UUID could start the flow
+    and bind their own Microsoft account to that department. It now returns the
+    Microsoft authorize URL as JSON (same shape as /me/microsoft/login) so the
+    frontend calls it with its Bearer token first, then opens the returned URL.
+    """
     dept = (await db.execute(select(Department).where(Department.id == department_id))).scalars().first()
     if not dept:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
     state, dept_auth_url = _prepare_dept_oauth(dept)
-    response = RedirectResponse(url=dept_auth_url, status_code=status.HTTP_302_FOUND)
     _set_oauth_cookies(response, state=state, department_id=dept.id, origin=OAUTH_ORIGIN_ADMIN)
-    return response
+    return MicrosoftLoginUrlResponse(redirect_url=dept_auth_url)
 
 
 @router.get("/me/microsoft/login", response_model=MicrosoftLoginUrlResponse)
