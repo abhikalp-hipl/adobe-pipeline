@@ -1,5 +1,5 @@
 ﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Mail, Pencil, Plug, Trash2, XCircle } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, EyeOff, Mail, Pencil, Plug, Trash2, XCircle } from "lucide-react";
 import {
   createAdminDepartment,
   deleteAdminDepartment,
@@ -178,6 +178,7 @@ function AdminSelectField({ value, onChange, distributionEmails }) {
 
 function DepartmentFormFields({ form, setForm, distError, setDistError, passwordOptional, errors }) {
   const fieldErrors = errors || {};
+  const [showPassword, setShowPassword] = useState(false);
 
   const addEmail = () => {
     const raw = form.emailDraft.trim().toLowerCase();
@@ -234,22 +235,35 @@ function DepartmentFormFields({ form, setForm, distError, setDistError, password
         <label className="block text-xs text-slate-500 mb-1">
           {passwordOptional ? "New password (leave blank to keep current)" : "Shared login password"}
         </label>
-        <input
-          type="password"
-          className={inputClass(Boolean(fieldErrors.password))}
-          value={form.password}
-          onChange={(e) => setForm({ ...form, password: e.target.value })}
-          aria-invalid={Boolean(fieldErrors.password)}
-          required={!passwordOptional}
-          minLength={passwordOptional ? undefined : DEPT_LIMITS.PASSWORD_MIN}
-          maxLength={DEPT_LIMITS.PASSWORD_MAX}
-          autoComplete="new-password"
-        />
+        <div className="relative">
+          <input
+            type={showPassword ? "text" : "password"}
+            className={`${inputClass(Boolean(fieldErrors.password))} pr-10`}
+            value={form.password}
+            onChange={(e) => setForm({ ...form, password: e.target.value })}
+            aria-invalid={Boolean(fieldErrors.password)}
+            required={!passwordOptional}
+            minLength={passwordOptional ? undefined : DEPT_LIMITS.PASSWORD_MIN}
+            maxLength={DEPT_LIMITS.PASSWORD_MAX}
+            autoComplete="new-password"
+          />
+          <button
+            type="button"
+            onClick={() => setShowPassword((v) => !v)}
+            className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 hover:text-slate-600"
+            tabIndex={-1}
+            aria-label={showPassword ? "Hide password" : "Show password"}
+            title={showPassword ? "Hide password" : "Show password"}
+          >
+            {showPassword ? <EyeOff size={16} aria-hidden /> : <Eye size={16} aria-hidden />}
+          </button>
+        </div>
         <FieldError>
           {fieldErrors.password ||
-            (passwordOptional
-              ? `Leave blank to keep current. Minimum ${DEPT_LIMITS.PASSWORD_MIN} characters if changing.`
-              : `Minimum ${DEPT_LIMITS.PASSWORD_MIN} characters.`)}
+            (form.password.length < DEPT_LIMITS.PASSWORD_MIN &&
+              (passwordOptional
+                ? `Leave blank to keep current. Minimum ${DEPT_LIMITS.PASSWORD_MIN} characters if changing.`
+                : `Minimum ${DEPT_LIMITS.PASSWORD_MIN} characters.`))}
         </FieldError>
       </div>
       <DistributionEmailsField
@@ -504,10 +518,38 @@ export default function AdminPanel() {
       const { redirect_url: redirectUrl } = await startMicrosoftLoginForDept(id);
       if (!redirectUrl) throw new Error("No Microsoft sign-in URL returned.");
       const features = "width=520,height=700,menubar=no,toolbar=no,scrollbars=yes,resizable=yes";
-      const w = window.open(redirectUrl, "microsoft_dept_oauth", features);
-      if (!w || typeof w.closed === "undefined" || w.closed) {
+      const popup = window.open(redirectUrl, "microsoft_dept_oauth", features);
+      if (!popup || typeof popup.closed === "undefined" || popup.closed) {
         window.location.href = redirectUrl;
+        return;
       }
+      // The popup navigates through Microsoft's own origin, which commonly sends a
+      // Cross-Origin-Opener-Policy header that severs window.opener before the popup
+      // ever gets back to our origin — so the postMessage it tries to send on success
+      // (see the message-listener effect above) may never arrive here. Poll this
+      // department's connection status instead, and close the popup ourselves once it
+      // reports connected, or stop polling once the user closes it themselves.
+      const pollId = window.setInterval(async () => {
+        if (popup.closed) {
+          window.clearInterval(pollId);
+          await load();
+          return;
+        }
+        try {
+          const dept = await getAdminDepartment(id);
+          if (dept?.oauth_connected) {
+            window.clearInterval(pollId);
+            try {
+              popup.close();
+            } catch {
+              /* ignore — nothing more we can do if we can't close it */
+            }
+            await load();
+          }
+        } catch {
+          /* transient failure; keep polling */
+        }
+      }, 1500);
     } catch (err) {
       setError(extractApiErrorMessage(err, "Could not start Microsoft sign-in."));
     }
