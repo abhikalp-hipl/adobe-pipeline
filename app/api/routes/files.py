@@ -1,7 +1,9 @@
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -20,8 +22,26 @@ from app.services.storage.onedrive import OneDriveError, OneDriveNotFoundError
 # Streamed in fixed-size chunks so an upload is never read fully into memory.
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 
+# Only these render inline; anything else downloads as an attachment, so a file that
+# slipped into intake/processed with an executable-in-browser type (.html, .svg, ...)
+# never runs as a script on this origin, where the JWT lives in localStorage.
+_INLINE_SAFE_MIME_TYPES = {
+    "application/pdf",
+    "application/json",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel",
+}
+
 router = APIRouter(tags=["files"])
 logger = logging.getLogger(__name__)
+
+
+def _content_disposition(filename: str, *, inline: bool) -> str:
+    """Build a Content-Disposition header value safe against header injection
+    (stripped CR/LF/quotes) and non-ASCII filenames (RFC 5987 fallback)."""
+    disposition = "inline" if inline else "attachment"
+    safe_name = re.sub(r'[\r\n"]', "", filename).strip() or "download"
+    return f'{disposition}; filename="{safe_name}"; filename*=UTF-8\'\'{quote(safe_name)}'
 
 
 async def _folder_map(db: AsyncSession, department_id: str) -> dict[str, str]:
@@ -191,11 +211,17 @@ async def get_file_content(
 
     if filename.lower().endswith(".json") or mime_type == "application/json":
         try:
-            return JSONResponse(content=json.loads(content_content.decode("utf-8")))
+            return JSONResponse(
+                content=json.loads(content_content.decode("utf-8")),
+                headers={"X-Content-Type-Options": "nosniff"},
+            )
         except (ValueError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Invalid JSON file: {exc}") from exc
 
-    headers = {"Content-Disposition": f'inline; filename="{filename}"'}
+    headers = {
+        "Content-Disposition": _content_disposition(filename, inline=mime_type in _INLINE_SAFE_MIME_TYPES),
+        "X-Content-Type-Options": "nosniff",
+    }
     return StreamingResponse(iter([content_content]), media_type=mime_type, headers=headers)
 
 
@@ -237,5 +263,8 @@ async def get_file_preview_pdf(
     return StreamingResponse(
         iter([pdf_content]),
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{preview_name}"'},
+        headers={
+            "Content-Disposition": _content_disposition(preview_name, inline=True),
+            "X-Content-Type-Options": "nosniff",
+        },
     )
