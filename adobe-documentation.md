@@ -427,6 +427,31 @@ To wire this up:
    it. If not, check the file's owning group (`ls -l`) against the service
    user's groups (`id <service-user>`).
 
+### Known risks
+
+Not fixed in this pass — accepted for now, or needing a change too large for
+a minimal diff:
+
+- **`xlsx` 0.18.5 (prototype pollution, ReDoS).** Browser-side only: it
+  triggers when a department user opens a planted `.xlsx` sitting in a
+  folder someone else can write to (SFTP in server mode, or direct OneDrive
+  folder access in onedrive mode) — not a server-side or pre-auth exploit.
+  npm has no fixed version of this package; the remedy is swapping to
+  SheetJS's own fixed build (distributed outside npm) or another library,
+  not something to patch in place.
+- **The SSE JWT in the query string** (`/scheduler/events?token=...`). The
+  nginx `log_format` and uvicorn's `--no-access-log` above keep it out of
+  this stack's own logs, but it's still visible in the URL to any other
+  proxy, browser extension, or tool sitting in the request path.
+- **Microsoft tokens stored in plaintext in the database** (onedrive mode).
+  Anyone who can read `documents.db` (or wherever `DATABASE_URL` points) can
+  read every department's Microsoft access and refresh tokens. Encrypting
+  these at rest (e.g. a Fernet key from a new env var) is a real fix, not
+  done here.
+- **A deleted department's existing JWTs stay valid** until they naturally
+  expire (see `JWT_EXPIRE_MINUTES`) — deleting a department only makes its
+  API calls start 404ing, it doesn't revoke tokens already issued.
+
 ### Server test checklist
 
 #### Configuration
