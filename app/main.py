@@ -52,7 +52,7 @@ app.add_middleware(
 async def on_startup() -> None:
     validate_settings()
     logging.basicConfig(
-        level=logging.INFO,
+        level=app_settings.LOG_LEVEL,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
     logging.getLogger(__name__).info("Application startup: initializing database metadata")

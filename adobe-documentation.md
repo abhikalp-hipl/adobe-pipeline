@@ -85,7 +85,8 @@ npm run dev
 ```
 
 1. Open `http://localhost:5173/login`.
-2. Sign in as super admin (defaults: `admin` / `changeme`, or values from `SUPER_ADMIN_*`).
+2. Sign in as super admin — username defaults to `admin` (`SUPER_ADMIN_USERNAME`);
+   there is no default password, it must be set via `SUPER_ADMIN_PASSWORD`.
 3. Create a department in `/admin`, then connect Microsoft OAuth for that department.
 4. Sign in as the department user, confirm OneDrive folders under `AdobePipeline/`, and place files in `intake`.
 5. Wait for the scheduler interval or trigger a run from the dashboard.
@@ -97,42 +98,75 @@ npm run dev
 
 | Name | Description | Required |
 |------|-------------|----------|
-| `ADOBE_CLIENT_ID` | Adobe PDF Services client ID (alias: `PDF_SERVICES_CLIENT_ID`) | Yes (for processing) |
-| `ADOBE_CLIENT_SECRET` | Adobe PDF Services client secret (alias: `PDF_SERVICES_CLIENT_SECRET`) | Yes (for processing) |
-| `STORAGE_PROVIDER` | Must be `onedrive` | Yes |
-| `MS_CLIENT_ID` | Microsoft Entra application client ID | Yes (for OneDrive) |
-| `MS_CLIENT_SECRET` | Microsoft Entra client secret | Yes (for OneDrive) |
-| `MS_TENANT_ID` | Microsoft tenant ID | Yes (for OneDrive) |
+| `JWT_SECRET` | Secret for app JWTs — at least 32 random characters, no default | Yes |
+| `JWT_EXPIRE_MINUTES` | JWT lifetime in minutes (default `480`) | Optional |
+| `SUPER_ADMIN_USERNAME` | Bootstrap super-admin username (default `admin`) | Optional |
+| `SUPER_ADMIN_PASSWORD` | Bootstrap super-admin password — no default, used only to create the first super admin on an empty database | Yes, the first time |
+| `CORS_ORIGINS` | Comma-separated browser origins allowed cross-origin; leave empty when nginx serves frontend+API from one origin | Optional |
+| `ENABLE_DOCS` | Enable `/docs`, `/redoc`, `/openapi.json` (default `false`) | Optional |
+| `COOKIE_SECURE` | `Secure` flag on the OAuth cookies (default `true`; `false` only for plain-http local dev) | Optional |
+| `STORAGE_BACKEND` | `onedrive` (default) or `server`. `STORAGE_PROVIDER` is accepted as an alias for one release | Optional |
+| `STORAGE_ROOT` | Absolute path for local-filesystem storage | Yes, if `STORAGE_BACKEND=server` |
+| `INTAKE_STABLE_SECONDS` | Seconds an intake file's size/mtime must be unchanged before it's processed (default `10`) | Optional |
+| `MAX_UPLOAD_MB` | Browser-upload size limit, server mode only (default `100`) | Optional |
+| `MS_CLIENT_ID` | Microsoft Entra application client ID | Yes, if `STORAGE_BACKEND=onedrive` |
+| `MS_CLIENT_SECRET` | Microsoft Entra client secret | Yes, if `STORAGE_BACKEND=onedrive` |
 | `MS_REDIRECT_URI` | OAuth callback URL (default `http://localhost:8000/auth/callback`) | Optional |
 | `MS_DEPT_OAUTH_PROMPT` | OAuth prompt mode (default `select_account`) | Optional |
-| `FRONTEND_DASHBOARD_URL` | Post-OAuth dashboard redirect (default `http://localhost:5173/dashboard`) | Optional |
+| `FRONTEND_DASHBOARD_URL` | Post-OAuth dashboard redirect, also the link used in emails (default `http://localhost:5173/dashboard`) | Optional |
 | `FRONTEND_ADMIN_URL` | Post-OAuth admin redirect (default `http://localhost:5173/admin`) | Optional |
-| `JWT_SECRET` | Secret for app JWTs | Yes (change from default) |
-| `JWT_EXPIRE_MINUTES` | JWT lifetime in minutes (default `1440`) | Optional |
-| `SUPER_ADMIN_USERNAME` | Bootstrap super-admin username (default `admin`) | Optional |
-| `SUPER_ADMIN_PASSWORD` | Bootstrap super-admin password (default `changeme`) | Optional |
-| `SMTP_HOST` | SMTP host | Yes (for email) |
-| `SMTP_PORT` | SMTP port | Yes (for email) |
-| `SMTP_USER` | SMTP username | Yes (for email) |
-| `SMTP_PASSWORD` | SMTP password | Yes (for email) |
-| `EMAIL_FROM` | From address for outbound mail | Yes (for email) |
+| `ADOBE_CLIENT_ID` | Adobe PDF Services client ID (alias: `PDF_SERVICES_CLIENT_ID`) | Yes |
+| `ADOBE_CLIENT_SECRET` | Adobe PDF Services client secret (alias: `PDF_SERVICES_CLIENT_SECRET`) | Yes |
+| `SMTP_HOST` | SMTP host | Yes |
+| `SMTP_PORT` | SMTP port | Yes |
+| `SMTP_USER` | SMTP username | Yes |
+| `SMTP_PASSWORD` | SMTP password | Yes |
+| `EMAIL_FROM` | From address for outbound mail | Yes |
 | `SMTP_USE_SSL` | Use SSL instead of STARTTLS (`true`/`false`) | Optional |
 | `SMTP_TLS_CA_FILE` | Custom CA file for SMTP TLS | Optional |
-| `SMTP_TLS_INSECURE` | Disable SMTP TLS cert verification | Optional |
+| `SMTP_TLS_INSECURE` | Disable SMTP TLS cert verification — never enable in production | Optional |
 | `SCHEDULER_INTERVAL_SECONDS` | Default poll interval (default `300`) | Optional |
 | `MAX_FILES_PER_CYCLE` | Files processed per cycle (default `2`) | Optional |
 | `MAX_CYCLES_PER_RUN` | Max cycles per scheduled run (default `20`) | Optional |
 | `PROCESSING_DELAY_SECONDS` | Delay between files (default `5`) | Optional |
 | `MAX_PDF_SIZE_MB` | Max PDF size in MB (default `100`) | Optional |
+| `LOG_LEVEL` | Root log level, e.g. `INFO`, `WARNING`, `DEBUG` (default `INFO`) | Optional |
+| `ENV_FILE` | Absolute path to the `.env` file, if not the project root | Optional |
 
 ### Frontend (`frontend/.env`)
 
 | Name | Description | Required |
 |------|-------------|----------|
-| `VITE_API_BASE` | Backend base URL (default `http://localhost:8000`) | Optional |
+| `VITE_API_BASE` | Backend base URL, read only at build time (default `http://localhost:8000`) | Optional |
 
 
 ## Production / server deployment
+
+### Reverse proxy and client IPs
+
+The login rate limiter (`POST /auth/login`) and anything else that keys on the
+caller's IP read it from `request.client.host`, never from an `X-Forwarded-For`
+header directly — the app does not trust that header on its own, since a client
+can set it to anything. Behind nginx (or any reverse proxy), two things both
+need to be true for `request.client.host` to actually be the visitor's IP
+instead of the proxy's:
+
+1. **nginx forwards it**: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
+   in the `location` block that proxies to uvicorn.
+2. **uvicorn is told to trust nginx and rewrite the client from it**:
+   ```bash
+   uvicorn app.main:app --host 127.0.0.1 --port 8000 \
+     --proxy-headers --forwarded-allow-ips=127.0.0.1
+   ```
+   `--forwarded-allow-ips` should be nginx's address (`127.0.0.1` when nginx
+   and uvicorn run on the same host) — uvicorn only honors `X-Forwarded-For`
+   from a connection that already comes from a trusted address, so a client
+   can't spoof its own IP by sending that header straight to uvicorn.
+
+Without both, every request looks like it comes from nginx's own address, and
+the per-IP part of the login rate limit effectively becomes a single shared
+bucket — one attacker hammering a known username can lock out every real user
+behind that nginx for a minute at a time.
 
 ### SFTP intake access (server storage mode)
 

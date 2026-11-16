@@ -66,7 +66,6 @@ class Settings:
     MAX_UPLOAD_MB: int = _int_from_env("MAX_UPLOAD_MB", 100)
     MS_CLIENT_ID: str = _str_from_env("MS_CLIENT_ID", "")
     MS_CLIENT_SECRET: str = _str_from_env("MS_CLIENT_SECRET", "")
-    MS_TENANT_ID: str = _str_from_env("MS_TENANT_ID", "")
     MS_REDIRECT_URI: str = _str_from_env("MS_REDIRECT_URI", "http://localhost:8000/auth/callback")
     FRONTEND_DASHBOARD_URL: str = _str_from_env("FRONTEND_DASHBOARD_URL", "http://localhost:5173/dashboard")
     FRONTEND_ADMIN_URL: str = _str_from_env("FRONTEND_ADMIN_URL", "http://localhost:5173/admin")
@@ -85,6 +84,8 @@ class Settings:
     ENABLE_DOCS: bool = _bool_from_env("ENABLE_DOCS", False)
     # Secure flag for the OAuth cookies. Set COOKIE_SECURE=false only for plain-http local dev.
     COOKIE_SECURE: bool = _bool_from_env("COOKIE_SECURE", True)
+    # Root log level: DEBUG, INFO, WARNING, ERROR, CRITICAL.
+    LOG_LEVEL: str = _str_from_env("LOG_LEVEL", "INFO").upper()
 
     @property
     def STORAGE_PROVIDER(self) -> str:
@@ -103,9 +104,15 @@ def _env_missing(*names: str) -> list[str]:
     return [name for name in names if not (os.getenv(name) or "").strip()]
 
 
+_VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
 def validate_settings() -> None:
     """Fail fast, with one clear message, when required configuration is missing or insecure."""
     problems: list[str] = []
+
+    if settings.LOG_LEVEL not in _VALID_LOG_LEVELS:
+        problems.append(f"LOG_LEVEL must be one of {sorted(_VALID_LOG_LEVELS)}, got: {settings.LOG_LEVEL!r}")
 
     if settings.JWT_SECRET == _INSECURE_JWT_SECRET or len(settings.JWT_SECRET) < _MIN_JWT_SECRET_LENGTH:
         problems.append(
