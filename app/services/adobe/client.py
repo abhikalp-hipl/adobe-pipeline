@@ -30,7 +30,6 @@ from adobe.pdfservices.operation.pdfjobs.result.create_pdf_result import CreateP
 from adobe.pdfservices.operation.pdfjobs.result.pdf_accessibility_checker_result import (
     PDFAccessibilityCheckerResult,
 )
-from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +45,6 @@ class AdobeClient:
         client_secret: str | None = None,
     ) -> None:
         logger.info("Adobe client initialization started")
-        self._load_env_if_needed()
         self.client_id = client_id or os.getenv("ADOBE_CLIENT_ID") or os.getenv("PDF_SERVICES_CLIENT_ID")
         self.client_secret = client_secret or os.getenv("ADOBE_CLIENT_SECRET") or os.getenv("PDF_SERVICES_CLIENT_SECRET")
 
@@ -62,15 +60,6 @@ class AdobeClient:
         )
         self._pdf_services = PDFServices(credentials=credentials)
         logger.info("Adobe client initialized successfully")
-
-    @staticmethod
-    def _load_env_if_needed() -> None:
-        if (os.getenv("ADOBE_CLIENT_ID") and os.getenv("ADOBE_CLIENT_SECRET")) or (
-            os.getenv("PDF_SERVICES_CLIENT_ID") and os.getenv("PDF_SERVICES_CLIENT_SECRET")
-        ):
-            return
-        load_dotenv(dotenv_path=Path(".env"), override=False)
-        logger.info("Environment loaded from .env for Adobe credentials")
 
     def upload_asset(self, file_path: str | Path) -> str:
         source = Path(file_path)
