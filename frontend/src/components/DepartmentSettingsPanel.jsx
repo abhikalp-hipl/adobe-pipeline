@@ -57,7 +57,7 @@ function DistributionEmailsSection({ distributionEmails, emailInput, setEmailInp
 }
 
 export default function DepartmentSettingsPanel() {
-  const { isServerMode } = useAppConfig();
+  const { isOnedriveMode } = useAppConfig();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -147,7 +147,7 @@ export default function DepartmentSettingsPanel() {
           )}
           <DeptReadonlyField label="Department name" value={data.name} />
           <DeptReadonlyField
-            label={`Department admin${isServerMode ? "" : " (Microsoft)"}`}
+            label={`Department admin${isOnedriveMode ? " (Microsoft)" : ""}`}
             value={data.admin_email || "— (set by super admin)"}
           />
           <ScheduleIntervalPicker

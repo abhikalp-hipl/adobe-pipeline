@@ -149,15 +149,15 @@ function DistributionEmailsField({ emails, emailDraft, setEmailDraft, onAdd, onR
 }
 
 function AdminSelectField({ value, onChange, distributionEmails }) {
-  const { isServerMode } = useAppConfig();
+  const { isOnedriveMode } = useAppConfig();
   return (
     <div>
       <label className="block text-xs text-slate-500 mb-1">
-        Department admin{isServerMode ? "" : " (Microsoft)"}
+        Department admin{isOnedriveMode ? " (Microsoft)" : ""}
       </label>
       <p className="text-xs text-slate-400 mb-2">
         Must be one of the distribution emails.
-        {isServerMode ? "" : " Used as a sign-in hint when connecting Microsoft for this department."}
+        {isOnedriveMode ? " Used as a sign-in hint when connecting Microsoft for this department." : ""}
       </p>
       <select
         className="w-full border rounded px-3 py-2 bg-white"
@@ -293,7 +293,7 @@ function DepartmentFormFields({ form, setForm, distError, setDistError, password
 }
 
 export default function AdminPanel() {
-  const { isServerMode } = useAppConfig();
+  const { isOnedriveMode } = useAppConfig();
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -565,7 +565,7 @@ export default function AdminPanel() {
                   <th className="px-4 py-3 font-medium">Name</th>
                   <th className="px-4 py-3 font-medium">Dept login</th>
                   <th className="px-4 py-3 font-medium">Admin</th>
-                  {isServerMode ? null : <th className="px-4 py-3 font-medium">Microsoft</th>}
+                  {isOnedriveMode ? <th className="px-4 py-3 font-medium">Microsoft</th> : null}
                   <th className="px-4 py-3 font-medium">Interval</th>
                   <th className="px-4 py-3 font-medium">Intake folder</th>
                   <th className="px-4 py-3 font-medium text-center">Actions</th>
@@ -590,7 +590,7 @@ export default function AdminPanel() {
                       <td className="px-4 py-3 text-slate-600 max-w-[220px] truncate" title={r.admin_email || ""}>
                         {r.admin_email || "—"}
                       </td>
-                      {isServerMode ? null : (
+                      {isOnedriveMode ? (
                         <td className="px-4 py-3">
                           {r.oauth_connected ? (
                             <span className="text-emerald-700">Connected{r.connected_email ? ` (${r.connected_email})` : ""}</span>
@@ -598,7 +598,7 @@ export default function AdminPanel() {
                             <span className="text-amber-700">Not connected</span>
                           )}
                         </td>
-                      )}
+                      ) : null}
                       <td className="px-4 py-3 text-slate-600">{formatIntervalHuman(r.scheduler_interval_seconds)}</td>
                       <td className="px-4 py-3 text-slate-500 max-w-md truncate" title={r.intake_folder}>
                         {r.intake_folder}
@@ -613,7 +613,7 @@ export default function AdminPanel() {
                             <Pencil size={14} aria-hidden />
                             Edit
                           </button>
-                          {isServerMode ? null : (
+                          {isOnedriveMode ? (
                             <button
                               type="button"
                               className="inline-flex items-center justify-center gap-1.5 rounded-md border border-indigo-600 bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-indigo-700"
@@ -623,7 +623,7 @@ export default function AdminPanel() {
                               <Plug size={14} aria-hidden />
                               Connect
                             </button>
-                          )}
+                          ) : null}
                           <button
                             type="button"
                             className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-600 shadow-sm hover:bg-red-50"

@@ -2,16 +2,17 @@ import { useEffect, useState } from "react";
 
 import { getAppConfig } from "../services/api";
 
-const FALLBACK_CONFIG = { storage_backend: "onedrive", max_upload_mb: 100, allowed_upload_extensions: [] };
-
 /**
  * Fetches GET /config (cached, see services/api.js) and exposes which storage
- * backend is active, so components can hide OneDrive-only UI in server mode.
- * Falls back to "onedrive" (today's behaviour) while loading or on error, so
- * nothing OneDrive-specific disappears before the real value is known.
+ * backend is active. Both isServerMode and isOnedriveMode are false until the
+ * backend is actually known (while loading, or if the fetch fails) — so
+ * mode-specific UI (the Microsoft "Connect" button, the upload button, ...)
+ * defaults to hidden rather than guessing, and nothing flashes briefly before
+ * disappearing.
  */
 export function useAppConfig() {
   const [config, setConfig] = useState(null);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -20,17 +21,18 @@ export function useAppConfig() {
         if (!cancelled) setConfig(cfg);
       })
       .catch(() => {
-        if (!cancelled) setConfig(FALLBACK_CONFIG);
+        if (!cancelled) setFailed(true);
       });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const resolved = config || FALLBACK_CONFIG;
+  const backend = config?.storage_backend;
   return {
-    config: resolved,
-    isServerMode: resolved.storage_backend === "server",
-    loading: config === null,
+    config: config || { storage_backend: null, max_upload_mb: 100, allowed_upload_extensions: [] },
+    isServerMode: backend === "server",
+    isOnedriveMode: backend === "onedrive",
+    loading: config === null && !failed,
   };
 }
