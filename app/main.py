@@ -85,7 +85,11 @@ def on_shutdown() -> None:
 app.include_router(documents_router)
 app.include_router(scheduler_router)
 app.include_router(dept_auth_router)
-app.include_router(auth_router)
+if app_settings.STORAGE_BACKEND == "onedrive":
+    # Microsoft OAuth routes are onedrive-only: in server mode there is no Microsoft
+    # account to connect, so the router (and its callback/state-cookie surface) isn't
+    # mounted at all.
+    app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(department_router)
 app.include_router(files_router)

@@ -59,5 +59,7 @@ def get_storage(department_id: str | None = None, *, db: AsyncSession | None = N
 
         return OneDriveStorage(department_id=department_id, db=db)
     if backend == "server":
-        raise NotImplementedError("STORAGE_BACKEND=server is not implemented yet.")
+        from app.services.storage.local_storage import LocalStorage
+
+        return LocalStorage(department_id=department_id, db=db)
     raise ValueError(f"Unknown STORAGE_BACKEND '{backend}'. Expected 'onedrive' or 'server'.")

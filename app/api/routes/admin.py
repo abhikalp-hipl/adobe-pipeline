@@ -3,7 +3,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -21,6 +21,7 @@ from app.db.models import (
     PipelineRunFile,
 )
 from app.services.auth.app_auth import CurrentUser, hash_password, require_super_admin
+from app.services.storage.validation import validate_folder_name
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 logger = logging.getLogger(__name__)
@@ -50,6 +51,13 @@ class DepartmentConfigPayload(BaseModel):
     processed_folder: str = Field(min_length=1, max_length=512)
     output_success_folder: str = Field(min_length=1, max_length=512)
     output_failure_folder: str = Field(min_length=1, max_length=512)
+
+    @field_validator(
+        "intake_folder", "processed_folder", "output_success_folder", "output_failure_folder"
+    )
+    @classmethod
+    def _validate_folder(cls, value: str) -> str:
+        return validate_folder_name(value)
 
 
 class DepartmentCreateRequest(BaseModel):

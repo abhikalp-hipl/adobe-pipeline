@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.db.database import get_db
 from app.db.models import DepartmentConfig
 from app.services.auth.app_auth import CurrentUser, require_dept_user
@@ -124,6 +125,11 @@ async def get_file_preview_pdf(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Preview PDF conversion supports DOC and DOCX only.",
+            )
+        if settings.STORAGE_BACKEND != "onedrive":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="DOC/DOCX preview is not available when STORAGE_BACKEND=server.",
             )
         pdf_content = await storage.get_file_content_as_pdf(file_id=file_id)
     except MicrosoftAuthError as exc:

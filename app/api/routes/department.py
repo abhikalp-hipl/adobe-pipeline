@@ -3,15 +3,17 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
 from app.db.database import get_db
 from app.db.models import Department, DepartmentConfig, DepartmentEmailMember, DepartmentOAuthToken, NotificationSettings
 from app.services.auth.app_auth import CurrentUser, require_dept_user
 from app.services.auth.microsoft_auth import MicrosoftAuthError, MicrosoftAuthService
+from app.services.storage.validation import validate_folder_name
 
 router = APIRouter(prefix="/departments", tags=["departments"])
 logger = logging.getLogger(__name__)
@@ -25,6 +27,13 @@ class DepartmentConfigPayload(BaseModel):
     processed_folder: str = Field(min_length=1, max_length=512)
     output_success_folder: str = Field(min_length=1, max_length=512)
     output_failure_folder: str = Field(min_length=1, max_length=512)
+
+    @field_validator(
+        "intake_folder", "processed_folder", "output_success_folder", "output_failure_folder"
+    )
+    @classmethod
+    def _validate_folder(cls, value: str) -> str:
+        return validate_folder_name(value)
 
 
 class DepartmentMeResponse(BaseModel):
@@ -58,6 +67,8 @@ async def get_my_microsoft_status(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> DepartmentMicrosoftStatusResponse:
     assert user.department_id
+    if settings.STORAGE_BACKEND != "onedrive":
+        return DepartmentMicrosoftStatusResponse(connected=True, connected_email=None, reason=None)
     tok = (
         (await db.execute(select(DepartmentOAuthToken).where(DepartmentOAuthToken.department_id == user.department_id)))
         .scalars()

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import threading
+import time
 import uuid
 import json
 import tempfile
@@ -49,8 +50,9 @@ from app.services.storage.onedrive import (
 
 logger = logging.getLogger(__name__)
 
-INTAKE_DIR = Path("storage/intake")
 IGNORED_SUFFIXES = {".tmp", ".part", ".swp"}
+# Matches the documents.filename column width; see _build_server_dedupe_key.
+SERVER_DEDUPE_KEY_MAX_LENGTH = 512
 ALLOWED_INPUT_EXTENSIONS = {".pdf", ".doc", ".docx"}
 DENIED_EXTENSIONS = {".xlsx", ".json", ".html"}
 GENERATED_ARTIFACT_SUFFIXES = (
@@ -174,6 +176,8 @@ class Scheduler:
         self._dept_running: set[str] = set()
         self._dept_status: dict[str, dict[str, object]] = {}
         self._ensured_dept_folders: set[str] = set()
+        # Server-mode intake stability tracking: department_id -> {file_id: {size, mtime, first_seen_at}}.
+        self._intake_watch: dict[str, dict[str, dict[str, object]]] = {}
         self._events = _EventBroker()
         self._current_run_ids: dict[str, str] = {}
 
@@ -730,76 +734,6 @@ class Scheduler:
                 logger.exception("EOD summary check failed")
             self._stop_event.wait(60)
 
-    def _poll_local_intake_folder(self, *, department_id: str | None = None) -> dict:
-        candidate_files: list[Path] = []
-        for path in sorted(INTAKE_DIR.iterdir(), key=lambda item: item.name.lower()):
-            is_processible, reason = self._is_processible_file(path)
-            if is_processible:
-                candidate_files.append(path)
-                continue
-
-            if reason == "generated":
-                logger.info("Scheduler skipped generated file: filename=%s", path.name)
-            elif reason == "invalid":
-                logger.info("Scheduler skipped invalid file: filename=%s", path.name)
-
-        process_batch = candidate_files[: self.max_files_per_cycle]
-        logger.info(
-            "Scheduler batch prepared: candidates=%d processing_now=%d deferred=%d max_per_cycle=%d",
-            len(candidate_files),
-            len(process_batch),
-            max(0, len(candidate_files) - len(process_batch)),
-            self.max_files_per_cycle,
-        )
-
-        processed_count = 0
-        skipped_count = len(candidate_files) - len(process_batch)
-        failed_count = 0
-        files_summary: list[dict[str, object]] = []
-        access_passed = 0
-        access_failed = 0
-        access_manual = 0
-
-        for index, file_path in enumerate(process_batch):
-            total_files = max(1, len(process_batch))
-            self._mark_pipeline_progress(
-                department_id=department_id,
-                filename=file_path.name,
-                progress=int((index / total_files) * 100),
-            )
-            result = self._register_and_trigger(file_path=file_path, source_id=None, department_id=department_id)
-            if result:
-                processed_count += 1
-                rp = str(result.get("report_path") or "")
-                summary = result.get("accessibility") or {"passed": 0, "failed": 0, "manual": 0}
-                status = str(result.get("status", ""))
-                if status == DocumentStatus.FAILED.value:
-                    failed_count += 1
-                files_summary.append(
-                    {
-                        "name": result.get("name", ""),
-                        "status": status,
-                        "error": result.get("error", ""),
-                        "output_stem": Scheduler._output_stem_from_report_path(rp),
-                        "accessibility": summary,
-                    }
-                )
-                access_passed += int(summary.get("passed", 0))
-                access_failed += int(summary.get("failed", 0))
-                access_manual += int(summary.get("manual", 0))
-            else:
-                skipped_count += 1
-            if index < len(process_batch) - 1 and self.processing_delay_seconds > 0:
-                self._stop_event.wait(self.processing_delay_seconds)
-
-        return {
-            "processed": processed_count,
-            "skipped": skipped_count,
-            "failed": failed_count,
-            "files": files_summary,
-            "accessibility": {"passed": access_passed, "failed": access_failed, "manual": access_manual},
-        }
-
     async def _drain_intake_for_run(self, department_id: str | None = None) -> dict[str, object]:
         files_summary: list[dict[str, object]] = []
         total_processed = 0
@@ -814,12 +748,12 @@ class Scheduler:
             cycle_number += 1
             if self.storage_provider == "onedrive":
                 cycle_result = await self.process_onedrive_intake(department_id=department_id)
-            elif self.storage_provider == "local":
-                cycle_result = self._poll_local_intake_folder(department_id=department_id)
+            elif self.storage_provider == "server":
+                cycle_result = await self.process_server_intake(department_id=department_id)
             else:
                 raise RuntimeError(
                     f"Unsupported storage provider '{self.storage_provider}'. "
-                    "Expected one of: onedrive, local."
+                    "Expected one of: onedrive, server."
                 )
 
             processed_this_cycle = int(cycle_result.get("processed", 0))
@@ -1055,141 +989,6 @@ class Scheduler:
             "accessibility": {"passed": access_passed, "failed": access_failed, "manual": access_manual},
         }
 
-    async def _register_and_trigger(
-        self,
-        file_path: Path,
-        source_id: str | None,
-        original_filename: str | None = None,
-        *,
-        department_id: str | None = None,
-    ) -> dict[str, str] | None:
-        display_filename = original_filename or file_path.name
-        filename = file_path.name
-        logger.info("Scheduler evaluating file: filename=%s source_id=%s", display_filename, source_id or "n/a")
-        async with SessionLocal() as db:
-            try:
-                dedupe_key = source_id or filename
-                if department_id:
-                    existing = (
-                        await db.execute(
-                            select(Document).where(
-                                and_(Document.filename == dedupe_key, Document.department_id == department_id)
-                            )
-                        )
-                    ).scalars().first()
-                else:
-                    existing = (await db.execute(select(Document).where(Document.filename == dedupe_key))).scalars().first()
-                if existing:
-                    if existing.status == DocumentStatus.FAILED:
-                        logger.info(
-                            "Scheduler skipping recently failed file: filename=%s source_id=%s document_id=%s",
-                            display_filename,
-                            source_id or "n/a",
-                            existing.id,
-                        )
-                    else:
-                        logger.info(
-                            "Skipping file because it was already processed: filename=%s source_id=%s document_id=%s. Action required: rename the file or upload a different file.",
-                            display_filename,
-                            source_id or "n/a",
-                            existing.id,
-                        )
-                    return {
-                        "name": display_filename,
-                        "status": existing.status.value,
-                        "error": "This file was already processed earlier. Please rename the file or upload a different file.",
-                        "report_path": "",
-                    }
-
-                document = Document(
-                    filename=dedupe_key,
-                    status=DocumentStatus.UPLOADED,
-                    department_id=department_id,
-                )
-                db.add(document)
-                await db.commit()
-                await db.refresh(document)
-                logger.info(
-                    "Scheduler created document: document_id=%s dedupe_key=%s source_file=%s",
-                    document.id,
-                    dedupe_key,
-                    display_filename,
-                )
-
-                orchestrator = Orchestrator(db=db)
-                result = await orchestrator.process_document(document_id=document.id, input_path=file_path)
-
-                if self.storage_provider == "onedrive":
-                    output_success_folder = None
-                    if department_id:
-                        cfg = (
-                            await db.execute(
-                                select(DepartmentConfig).where(DepartmentConfig.department_id == department_id)
-                            )
-                        ).scalars().first()
-                        output_success_folder = cfg.output_success_folder if cfg else None
-                    try:
-                        await self._upload_onedrive_outputs(
-                            tagged_pdf_path=result["tagged_pdf_path"],
-                            report_path=result["report_path"],
-                            autotag_report_path=result.get("autotag_report_path"),
-                            department_id=department_id,
-                            output_success_folder=output_success_folder,
-                        )
-                    except OneDriveError:
-                        document.status = DocumentStatus.FAILED
-                        db.add(document)
-                        await db.commit()
-                        logger.exception("Scheduler failed to upload outputs to OneDrive: document_id=%s", document.id)
-                        return {
-                            "name": display_filename,
-                            "status": DocumentStatus.FAILED.value,
-                            "error": "Failed to upload outputs to OneDrive.",
-                            "report_path": result.get("report_path", ""),
-                            "accessibility": {"passed": 0, "failed": 0, "manual": 0},
-                        }
-                report_path = str(result.get("report_path") or "")
-                summary = self._read_accessibility_summary(report_path) if report_path else {"passed": 0, "failed": 0, "manual": 0}
-                logger.info("Scheduler triggered processing: document_id=%s", document.id)
-                return {
-                    "name": display_filename,
-                    "status": DocumentStatus.COMPLETED.value,
-                    "error": "",
-                    "report_path": report_path,
-                    "accessibility": summary,
-                }
-            except IntegrityError:
-                await db.rollback()
-                logger.info("Scheduler encountered duplicate file insert: filename=%s", display_filename)
-                return {"name": display_filename, "status": "SKIPPED", "error": "Duplicate insert ignored.", "report_path": ""}
-            except OrchestratorError as exc:
-                logger.exception("Scheduler processing failed for file: filename=%s", display_filename)
-                failed_step = getattr(exc, "failed_step", "") or "unknown"
-                progress_map = {"fetch": 5, "convert_to_pdf": 30, "precheck": 45, "auto_tag": 60, "check_accessibility": 80}
-                self._record_failure(
-                    department_id=department_id,
-                    filename=display_filename,
-                    failed_step=failed_step,
-                    error=str(exc) or "Pipeline failed.",
-                    progress=int(progress_map.get(failed_step, 40)),
-                )
-                return {
-                    "name": display_filename,
-                    "status": DocumentStatus.FAILED.value,
-                    "error": str(exc) or "Pipeline failed.",
-                    "report_path": "",
-                    "accessibility": {"passed": 0, "failed": 0, "manual": 0},
-                }
-            except Exception:
-                logger.exception("Scheduler failed while handling file: filename=%s", display_filename)
-                return {
-                    "name": display_filename,
-                    "status": DocumentStatus.FAILED.value,
-                    "error": "Scheduler failed while handling file.",
-                    "report_path": "",
-                    "accessibility": {"passed": 0, "failed": 0, "manual": 0},
-                }
-
     async def _register_and_trigger_onedrive(
         self,
         file_path: Path,
@@ -1306,6 +1105,358 @@ class Scheduler:
                     "name": original_filename,
                     "status": DocumentStatus.FAILED.value,
                     "error": "Upload failed for OneDrive outputs.",
+                    "report_path": "",
+                    "accessibility": {"passed": 0, "failed": 0, "manual": 0},
+                }
+
+    # --- Server (local filesystem) storage intake -------------------------------------
+
+    async def process_server_intake(self, department_id: str | None = None) -> dict:
+        if not department_id:
+            raise ValueError("STORAGE_BACKEND=server requires a department_id for intake processing.")
+        return await self._process_server_intake_for_department(department_id)
+
+    async def _process_server_intake_for_department(self, department_id: str) -> dict:
+        async with SessionLocal() as db:
+            cfg = (await db.execute(select(DepartmentConfig).where(DepartmentConfig.department_id == department_id))).scalars().first()
+            if not cfg:
+                raise OneDriveError(f"Missing department config for department_id={department_id}")
+            intake_folder = cfg.intake_folder
+            processed_folder = cfg.processed_folder
+            output_success_folder = cfg.output_success_folder
+            output_failure_folder = cfg.output_failure_folder
+
+        storage = get_storage(department_id)
+        await storage.ensure_access()
+
+        if department_id not in self._ensured_dept_folders:
+            try:
+                await storage.ensure_pipeline_folders(
+                    intake_folder=intake_folder,
+                    processed_folder=processed_folder,
+                    output_success_folder=output_success_folder,
+                    output_failure_folder=output_failure_folder,
+                )
+                self._ensured_dept_folders.add(department_id)
+            except Exception:
+                logger.exception("Failed to ensure required local storage pipeline folders before intake processing.")
+
+        try:
+            all_files = await storage.list_files(folder_path=intake_folder)
+        except OneDriveError:
+            logger.exception("Scheduler failed to list local intake folder: department_id=%s folder=%s", department_id, intake_folder)
+            raise
+
+        candidate_files: list[dict] = []
+        for remote_file in sorted(all_files, key=lambda item: item["name"].lower()):
+            filename = Path(remote_file["name"]).name
+            is_processible, reason = self._is_processible_filename(filename)
+            if is_processible:
+                candidate_files.append(remote_file)
+                continue
+            if reason == "generated":
+                logger.info("Scheduler skipped generated local intake file: filename=%s", filename)
+            elif reason == "invalid":
+                logger.info("Scheduler skipped invalid local intake file: filename=%s", filename)
+
+        # Only files whose size/mtime have been unchanged for INTAKE_STABLE_SECONDS are
+        # candidates at all, so a file mid-upload (browser) or mid-copy (SFTP) is never grabbed.
+        stable_files = self._stable_server_candidates(department_id, candidate_files)
+
+        dedupe_pairs: list[tuple[dict, str]] = []
+        for item in stable_files:
+            try:
+                dedupe_key = self._build_server_dedupe_key(
+                    item["name"], int(item.get("size_bytes") or 0), int(item.get("mtime_epoch") or 0)
+                )
+            except ValueError:
+                logger.exception("Skipping local intake file with an unusable dedupe key: filename=%s", item["name"])
+                continue
+            dedupe_pairs.append((item, dedupe_key))
+
+        async with SessionLocal() as db:
+            dedupe_keys = [key for _, key in dedupe_pairs]
+            existing_keys: set[str] = set()
+            if dedupe_keys:
+                existing_rows = (
+                    await db.execute(
+                        select(Document.filename).where(
+                            and_(Document.filename.in_(dedupe_keys), Document.department_id == department_id)
+                        )
+                    )
+                ).all()
+                existing_keys = {row[0] for row in existing_rows}
+
+        process_batch: list[tuple[dict, str]] = []
+        for item, dedupe_key in dedupe_pairs:
+            if dedupe_key in existing_keys:
+                continue
+            process_batch.append((item, dedupe_key))
+            if len(process_batch) >= self.max_files_per_cycle:
+                break
+
+        logger.info(
+            "Local intake batch prepared: department_id=%s candidates=%d stable=%d unprocessed=%d processing_now=%d max_per_cycle=%d",
+            department_id,
+            len(candidate_files),
+            len(stable_files),
+            max(0, len(dedupe_pairs) - len(existing_keys)),
+            len(process_batch),
+            self.max_files_per_cycle,
+        )
+
+        processed_count = 0
+        skipped_count = len(candidate_files) - len(process_batch)
+        failed_count = 0
+        files_summary: list[dict[str, object]] = []
+        access_passed = 0
+        access_failed = 0
+        access_manual = 0
+        for index, (remote_file, dedupe_key) in enumerate(process_batch):
+            file_id = remote_file["id"]
+            filename = Path(remote_file["name"]).name
+            total_files = max(1, len(process_batch))
+            self._mark_pipeline_progress(
+                department_id=department_id,
+                filename=filename,
+                progress=int((index / total_files) * 100),
+            )
+            try:
+                with tempfile.TemporaryDirectory(prefix="server-intake-") as temp_dir:
+                    local_path = Path(temp_dir) / f"{file_id}_{filename}"
+                    await storage.download_file(file_id=file_id, local_path=local_path)
+                    logger.info("File copied from local intake: file_id=%s filename=%s local_path=%s", file_id, filename, local_path)
+                    result = await self._register_and_trigger_server(
+                        file_path=local_path,
+                        file_id=file_id,
+                        dedupe_key=dedupe_key,
+                        original_filename=filename,
+                        department_id=department_id,
+                        processed_folder=processed_folder,
+                        output_success_folder=output_success_folder,
+                        output_failure_folder=output_failure_folder,
+                    )
+                if result:
+                    processed_count += 1
+                    rp = str(result.get("report_path") or "")
+                    summary = result.get("accessibility") or {"passed": 0, "failed": 0, "manual": 0}
+                    files_summary.append(
+                        {
+                            "name": result.get("name", ""),
+                            "status": result.get("status", ""),
+                            "error": result.get("error", ""),
+                            "output_stem": Scheduler._output_stem_from_report_path(rp),
+                            "accessibility": summary,
+                        }
+                    )
+                    access_passed += int(summary.get("passed", 0))
+                    access_failed += int(summary.get("failed", 0))
+                    access_manual += int(summary.get("manual", 0))
+                else:
+                    skipped_count += 1
+            except OneDriveNotFoundError:
+                failed_count += 1
+                logger.error("Local intake file no longer exists: file_id=%s filename=%s", file_id, filename)
+                files_summary.append(
+                    {
+                        "name": filename,
+                        "status": DocumentStatus.FAILED.value,
+                        "error": "File no longer exists in the intake folder",
+                        "output_stem": "",
+                    }
+                )
+            except OneDriveError:
+                failed_count += 1
+                logger.exception("Failed to copy/process local intake file: file_id=%s filename=%s", file_id, filename)
+                files_summary.append(
+                    {
+                        "name": filename,
+                        "status": DocumentStatus.FAILED.value,
+                        "error": "Failed to copy/process local intake file",
+                        "output_stem": "",
+                    }
+                )
+            if index < len(process_batch) - 1 and self.processing_delay_seconds > 0:
+                self._stop_event.wait(self.processing_delay_seconds)
+
+        return {
+            "processed": processed_count,
+            "skipped": skipped_count,
+            "failed": failed_count,
+            "files": files_summary,
+            "accessibility": {"passed": access_passed, "failed": access_failed, "manual": access_manual},
+        }
+
+    def _stable_server_candidates(self, department_id: str, items: list[dict]) -> list[dict]:
+        """Only return items whose size and mtime have been unchanged for
+        INTAKE_STABLE_SECONDS. Tracks each file by its storage id with an
+        in-memory (size, mtime, first_seen_at) record and resets the timer
+        if the file changes again. Ignores *.part/*.tmp/dotfiles are already
+        filtered out by _is_processible_filename before this is called."""
+        now = time.monotonic()
+        watch = self._intake_watch.setdefault(department_id, {})
+        seen_ids: set[str] = set()
+        stable: list[dict] = []
+        for item in items:
+            file_id = item["id"]
+            seen_ids.add(file_id)
+            size = int(item.get("size_bytes") or 0)
+            mtime = int(item.get("mtime_epoch") or 0)
+            record = watch.get(file_id)
+            if record is None or record["size"] != size or record["mtime"] != mtime:
+                watch[file_id] = {"size": size, "mtime": mtime, "first_seen_at": now}
+                continue
+            if now - float(record["first_seen_at"]) >= settings.INTAKE_STABLE_SECONDS:
+                stable.append(item)
+        # Drop watch entries for files no longer listed, so memory doesn't grow unbounded.
+        for stale_id in list(watch.keys()):
+            if stale_id not in seen_ids:
+                watch.pop(stale_id, None)
+        return stable
+
+    @staticmethod
+    def _build_server_dedupe_key(filename: str, size_bytes: int, mtime_epoch: int) -> str:
+        """Synthetic dedupe key for server mode: name + size + mtime (whole seconds).
+
+        Reuses the same Document.filename column OneDrive's item id uses, so no
+        schema change is needed. Whole-second mtime avoids filesystem/SFTP/move
+        precision differences producing different keys for the same file. This
+        key is ONLY for duplicate detection — the real LocalStorage file id is
+        kept separate (see _register_and_trigger_server) for move/download calls,
+        since it must stay resolvable to a path regardless of content changes.
+        """
+        key = f"{filename}|{size_bytes}|{mtime_epoch}"
+        if len(key) > SERVER_DEDUPE_KEY_MAX_LENGTH:
+            raise ValueError(
+                f"Dedupe key too long for the documents.filename column "
+                f"({len(key)} > {SERVER_DEDUPE_KEY_MAX_LENGTH} chars): filename={filename!r}"
+            )
+        return key
+
+    async def _register_and_trigger_server(
+        self,
+        file_path: Path,
+        file_id: str,
+        dedupe_key: str,
+        original_filename: str,
+        *,
+        department_id: str,
+        processed_folder: str,
+        output_success_folder: str,
+        output_failure_folder: str,
+    ) -> dict[str, str] | None:
+        """Server-mode counterpart of _register_and_trigger_onedrive.
+
+        Not a literal reuse of that function: there, the same parameter is both
+        the dedupe key (Document.filename) and the file id passed to move_file.
+        In server mode those must be different values (dedupe_key encodes
+        name+size+mtime; file_id is the opaque, path-resolvable LocalStorage id),
+        so this mirrors its structure with the two kept separate.
+        """
+        document: Document | None = None
+        async with SessionLocal() as db:
+            try:
+                existing = (
+                    await db.execute(
+                        select(Document).where(
+                            and_(Document.filename == dedupe_key, Document.department_id == department_id),
+                        )
+                    )
+                ).scalars().first()
+                if existing:
+                    logger.info(
+                        "Skipping file because it was already processed: filename=%s dedupe_key=%s document_id=%s.",
+                        original_filename,
+                        dedupe_key,
+                        existing.id,
+                    )
+                    return {
+                        "name": original_filename,
+                        "status": existing.status.value,
+                        "error": "This file was already processed earlier. It must change (name, size or modified time) to be reprocessed.",
+                        "report_path": "",
+                    }
+
+                document = Document(filename=dedupe_key, status=DocumentStatus.UPLOADED, department_id=department_id)
+                db.add(document)
+                await db.commit()
+                await db.refresh(document)
+                logger.info(
+                    "Created document for local intake file: document_id=%s dedupe_key=%s filename=%s",
+                    document.id,
+                    dedupe_key,
+                    original_filename,
+                )
+
+                storage = get_storage(department_id, db=db)
+                await storage.ensure_access()
+                orchestrator = Orchestrator(db=db)
+                result = await orchestrator.process_document(document_id=document.id, input_path=file_path)
+                await storage.move_file(
+                    file_id=file_id,
+                    folder_path=processed_folder,
+                    filename=original_filename,
+                )
+                logger.info("Local intake original moved to processed: file_id=%s filename=%s", file_id, original_filename)
+                await self._upload_onedrive_outputs(
+                    tagged_pdf_path=result["tagged_pdf_path"],
+                    report_path=result["report_path"],
+                    autotag_report_path=result.get("autotag_report_path"),
+                    department_id=department_id,
+                    output_success_folder=output_success_folder,
+                )
+                report_path = str(result.get("report_path") or "")
+                summary = self._read_accessibility_summary(report_path) if report_path else {"passed": 0, "failed": 0, "manual": 0}
+                logger.info("Processed local intake file successfully: file_id=%s document_id=%s", file_id, document.id)
+                return {
+                    "name": original_filename,
+                    "status": DocumentStatus.COMPLETED.value,
+                    "error": "",
+                    "report_path": report_path,
+                    "accessibility": summary,
+                }
+            except IntegrityError:
+                await db.rollback()
+                logger.info("Duplicate local intake document insert ignored: dedupe_key=%s", dedupe_key)
+                return {"name": original_filename, "status": "SKIPPED", "error": "Duplicate insert ignored.", "report_path": ""}
+            except OrchestratorError as exc:
+                logger.exception("Processing failed for local intake file: file_id=%s filename=%s", file_id, original_filename)
+                try:
+                    # Fresh session (no db passed): the request session may be in a failed state here.
+                    await get_storage(department_id).move_file(
+                        file_id=file_id,
+                        folder_path=output_failure_folder,
+                        filename=original_filename,
+                    )
+                    logger.info("Local intake original moved to failure: file_id=%s filename=%s", file_id, original_filename)
+                except OneDriveError:
+                    logger.exception("Failed to move local intake original to failure: file_id=%s", file_id)
+                failed_step = getattr(exc, "failed_step", "") or "unknown"
+                progress_map = {"fetch": 5, "convert_to_pdf": 30, "precheck": 45, "auto_tag": 60, "check_accessibility": 80}
+                self._record_failure(
+                    department_id=department_id,
+                    filename=original_filename,
+                    failed_step=failed_step,
+                    error=str(exc) or "Pipeline failed.",
+                    progress=int(progress_map.get(failed_step, 40)),
+                )
+                return {
+                    "name": original_filename,
+                    "status": DocumentStatus.FAILED.value,
+                    "error": str(exc) or "Pipeline failed.",
+                    "report_path": "",
+                    "accessibility": {"passed": 0, "failed": 0, "manual": 0},
+                }
+            except OneDriveError:
+                if document:
+                    document.status = DocumentStatus.FAILED
+                    db.add(document)
+                    await db.commit()
+                logger.exception("Upload failed for local intake outputs: file_id=%s document_id=%s", file_id, document.id if document else "n/a")
+                return {
+                    "name": original_filename,
+                    "status": DocumentStatus.FAILED.value,
+                    "error": "Upload failed for local intake outputs.",
                     "report_path": "",
                     "accessibility": {"passed": 0, "failed": 0, "manual": 0},
                 }
@@ -1686,9 +1837,8 @@ class Scheduler:
         department_id: str | None = None,
         output_success_folder: str | None = None,
     ) -> None:
-        if not self.onedrive_client:
-            raise OneDriveError("OneDrive client is not initialized for upload.")
-
+        # Storage-agnostic despite the name: get_storage() below dispatches to whichever
+        # backend is configured, so this is reused for server mode's output upload too.
         target_folder = output_success_folder or OUTPUT_SUCCESS_FOLDER
         tagged_path_obj = Path(tagged_pdf_path)
         report_path_obj = Path(report_path)

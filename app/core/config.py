@@ -57,6 +57,11 @@ class Settings:
     MAX_CYCLES_PER_RUN: int = _int_from_env("MAX_CYCLES_PER_RUN", 20)
     PROCESSING_DELAY_SECONDS: int = _int_from_env("PROCESSING_DELAY_SECONDS", 5)
     STORAGE_BACKEND: str = _storage_backend_from_env()
+    # Absolute path to the local-filesystem storage root. Required when STORAGE_BACKEND=server.
+    STORAGE_ROOT: str = _str_from_env("STORAGE_ROOT", "")
+    # How long an intake file's size and mtime must stay unchanged before the poller treats it
+    # as fully written (server mode only; guards against grabbing a file mid-upload/mid-copy).
+    INTAKE_STABLE_SECONDS: int = _int_from_env("INTAKE_STABLE_SECONDS", 10)
     MS_CLIENT_ID: str = _str_from_env("MS_CLIENT_ID", "")
     MS_CLIENT_SECRET: str = _str_from_env("MS_CLIENT_SECRET", "")
     MS_TENANT_ID: str = _str_from_env("MS_TENANT_ID", "")
@@ -121,7 +126,20 @@ def validate_settings() -> None:
         problems.append(f"Missing SMTP settings: {', '.join(smtp_missing)}.")
 
     if settings.STORAGE_BACKEND == "server":
-        problems.append("STORAGE_BACKEND=server is not implemented yet; use STORAGE_BACKEND=onedrive.")
+        if not settings.STORAGE_ROOT:
+            problems.append("STORAGE_ROOT must be set to an absolute path when STORAGE_BACKEND=server.")
+        else:
+            storage_root = Path(settings.STORAGE_ROOT)
+            if not storage_root.is_absolute():
+                problems.append(f"STORAGE_ROOT must be an absolute path, got: {settings.STORAGE_ROOT!r}")
+            else:
+                try:
+                    storage_root.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    problems.append(f"STORAGE_ROOT '{storage_root}' does not exist and could not be created: {exc}")
+                else:
+                    if not os.access(storage_root, os.W_OK):
+                        problems.append(f"STORAGE_ROOT '{storage_root}' is not writable by the service user.")
 
     if settings.STORAGE_BACKEND == "onedrive":
         ms_missing = _env_missing("MS_CLIENT_ID", "MS_CLIENT_SECRET")
