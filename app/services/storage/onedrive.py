@@ -76,25 +76,6 @@ class OneDriveClient:
         )
         return response.content
 
-    async def create_share_link(
-        self,
-        access_token: str,
-        file_id: str,
-        link_type: str = "view",
-        scope: str = "anonymous",
-    ) -> str:
-        response = await self._request(
-            access_token,
-            "POST",
-            f"/items/{file_id}/createLink",
-            json={"type": link_type, "scope": scope},
-        )
-        payload = response.json()
-        web_url = payload.get("link", {}).get("webUrl")
-        if not web_url:
-            raise OneDriveError("Microsoft Graph createLink response missing link.webUrl.")
-        return web_url
-
     async def download_file(self, access_token: str, file_id: str, local_path: str | Path) -> Path:
         destination = Path(local_path)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -120,9 +101,6 @@ class OneDriveClient:
             return response.json()
         except OSError as exc:
             raise OneDriveError(f"Failed to read upload source file '{source}'.") from exc
-
-    async def delete_file(self, access_token: str, file_id: str) -> None:
-        await self._request(access_token, "DELETE", f"/items/{file_id}")
 
     async def move_file(
         self,
