@@ -1,8 +1,9 @@
 import json
 import logging
+from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,8 +13,12 @@ from app.db.database import get_db
 from app.db.models import DepartmentConfig
 from app.services.auth.app_auth import CurrentUser, require_dept_user
 from app.services.auth.microsoft_auth import MicrosoftAuthError
+from app.services.scheduler import ALLOWED_INPUT_EXTENSIONS
 from app.services.storage import get_storage
 from app.services.storage.onedrive import OneDriveError, OneDriveNotFoundError
+
+# Streamed in fixed-size chunks so an upload is never read fully into memory.
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 router = APIRouter(tags=["files"])
 logger = logging.getLogger(__name__)
@@ -74,6 +79,95 @@ async def list_files(
     ]
     logger.info("Files API response count: folder=%s count=%d", folder, len(response_payload))
     return response_payload
+
+
+@router.post("/files/upload", status_code=status.HTTP_201_CREATED)
+async def upload_intake_file(
+    user: Annotated[CurrentUser, Depends(require_dept_user)],
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Browser upload into the caller's department intake folder (server storage mode only).
+
+    Streams the body to a hidden ``.part`` file in chunks (never buffered fully
+    in memory), enforces MAX_UPLOAD_MB and the extension allow-list, checks PDF
+    magic bytes for .pdf uploads, then renames into place. The file then goes
+    through the same intake processing and duplicate detection as an SFTP drop.
+    """
+    if settings.STORAGE_BACKEND != "server":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Browser upload is only available when STORAGE_BACKEND=server.",
+        )
+    if not file.filename:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Filename is missing.")
+
+    ext = Path(file.filename).suffix.lower()
+    if ext not in ALLOWED_INPUT_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(ALLOWED_INPUT_EXTENSIONS))}.",
+        )
+
+    cfg = (
+        await db.execute(select(DepartmentConfig).where(DepartmentConfig.department_id == user.department_id))
+    ).scalars().first()
+    if not cfg:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department configuration not found.")
+
+    storage = get_storage(user.department_id, db=db)
+    try:
+        temp_path, final_path = storage.prepare_intake_upload(cfg.intake_folder, file.filename)
+    except OneDriveNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
+    total_written = 0
+    first_chunk = b""
+    try:
+        with temp_path.open("wb") as buffer:
+            while chunk := await file.read(_UPLOAD_CHUNK_BYTES):
+                total_written += len(chunk)
+                if total_written > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File exceeds the {settings.MAX_UPLOAD_MB} MB upload limit.",
+                    )
+                if not first_chunk:
+                    first_chunk = chunk
+                buffer.write(chunk)
+    except HTTPException:
+        temp_path.unlink(missing_ok=True)
+        raise
+    except OSError as exc:
+        temp_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to store uploaded file."
+        ) from exc
+    finally:
+        await file.close()
+
+    if total_written == 0:
+        temp_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
+
+    if ext == ".pdf" and not first_chunk.startswith(b"%PDF-"):
+        temp_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File does not look like a valid PDF.")
+
+    try:
+        temp_path.rename(final_path)
+    except OSError as exc:
+        temp_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to finalize uploaded file."
+        ) from exc
+
+    logger.info(
+        "Browser upload staged into intake: department_id=%s filename=%s size_bytes=%d",
+        user.department_id, final_path.name, total_written,
+    )
+    return {"name": final_path.name, "status": "queued"}
 
 
 @router.get("/file-content")

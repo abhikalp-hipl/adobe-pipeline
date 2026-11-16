@@ -178,6 +178,27 @@ class LocalStorage:
             raise OneDriveError(f"Failed to move file to '{destination}'.") from exc
         return {"id": self._encode_id(safe_folder, destination.name), "name": destination.name}
 
+    def prepare_intake_upload(self, folder_path: str, filename: str) -> tuple[Path, Path]:
+        """Resolve where a browser-uploaded file should land in ``folder_path``.
+
+        Returns ``(temp_path, final_path)``: ``final_path`` never collides with an
+        existing file (a numeric suffix is added instead, same as ``move_file``),
+        and ``temp_path`` is a hidden ``.part`` name next to it in the same
+        directory, so the intake poller (which already ignores dotfiles and
+        ``*.part``) never sees a partial upload, and the eventual rename is a
+        same-filesystem, near-atomic operation. The caller streams the upload
+        into ``temp_path`` and renames it to ``final_path`` once complete.
+        """
+        folder_root, _safe_folder = self._folder_root(folder_path)
+        self._mkdir_with_mode(folder_root, 0o2770)
+        try:
+            safe_name = sanitize_filename(filename)
+        except StoragePathError as exc:
+            raise OneDriveNotFoundError(str(exc)) from exc
+        final_path = self._unique_destination(folder_root, safe_name)
+        temp_path = folder_root / f".{final_path.name}.part"
+        return temp_path, final_path
+
     # ---- internals ------------------------------------------------------------
 
     @staticmethod

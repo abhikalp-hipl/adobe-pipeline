@@ -1,5 +1,5 @@
-import React from "react";
-import { Calendar, LogOut, Mail, Play, User } from "lucide-react";
+import React, { useRef, useState } from "react";
+import { Calendar, LogOut, Mail, Play, Upload, User } from "lucide-react";
 import Button from "./Button";
 
 export default function Navbar({
@@ -12,9 +12,25 @@ export default function Navbar({
   showProfileMenu,
   setShowProfileMenu,
   onLogout,
+  isServerMode = false,
+  onUploadFile,
 }) {
   const title = departmentName?.trim() || "Department";
   const emailLabel = `Emails (${emailCount || 0})`;
+  const fileInputRef = useRef(null);
+  const [uploading, setUploading] = useState(false);
+
+  const handleFileChosen = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || typeof onUploadFile !== "function") return;
+    setUploading(true);
+    try {
+      await onUploadFile(file);
+    } finally {
+      setUploading(false);
+    }
+  };
 
   return (
     <header className="sticky top-0 z-30 shrink-0 border-b border-gray-200 bg-white shadow-sm">
@@ -38,6 +54,27 @@ export default function Navbar({
                 <Play size={16} aria-hidden />
                 <span className="hidden sm:inline">Run Now</span>
               </Button>
+              {isServerMode && (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pdf,.doc,.docx"
+                    className="hidden"
+                    onChange={handleFileChosen}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={uploading}
+                    className="btn-secondary flex items-center gap-2 disabled:opacity-60"
+                    title="Upload a file to the intake folder"
+                  >
+                    <Upload size={16} aria-hidden />
+                    <span className="hidden sm:inline">{uploading ? "Uploading…" : "Upload"}</span>
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={onOpenEmailModal}

@@ -33,6 +33,15 @@ const isMicrosoftDependentRequest = (url) => {
   return MS_DEPENDENT_PATH_PATTERNS.some((re) => re.test(url));
 };
 
+// Requests that legitimately return 401 for reasons other than "the session JWT
+// expired" (a failed login attempt), so a 401 there must not force a logout.
+const AUTH_EXEMPT_PATH_PATTERNS = [/\/auth\/login(\?|$)/, /\/auth\/dept\/[^/]+\/login(\?|$)/];
+
+const isAuthExemptRequest = (url) => {
+  if (!url || typeof url !== "string") return false;
+  return AUTH_EXEMPT_PATH_PATTERNS.some((re) => re.test(url));
+};
+
 /**
  * Safely extract a human-readable error string from an axios/FastAPI error.
  *
@@ -87,6 +96,17 @@ api.interceptors.response.use(
       (typeof detailText === "string" && /microsoft|onedrive|graph|token/i.test(detailText));
     if (looksLikeMsFailure && isMicrosoftDependentRequest(url) && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent(MICROSOFT_CONNECTION_LOST_EVENT));
+    } else if (
+      status === 401 &&
+      !isMicrosoftDependentRequest(url) &&
+      !isAuthExemptRequest(url) &&
+      typeof window !== "undefined"
+    ) {
+      // Our own session JWT is invalid or expired: clear it and send the user back to login.
+      localStorage.removeItem(TOKEN_KEY);
+      if (window.location.pathname !== "/login") {
+        window.location.href = "/login";
+      }
     }
     return Promise.reject(error);
   }
@@ -151,6 +171,44 @@ export const clearDashboardSessionCache = () => {
 
 export const loginApp = async (username, password) => {
   const response = await api.post("/auth/login", { username, password });
+  return response.data;
+};
+
+/**
+ * Public, unauthenticated config: which storage backend is active and the
+ * browser-upload limits. Safe to call before login (e.g. to decide whether
+ * to render the OneDrive "Connect" UI at all). Cached for the page's lifetime
+ * (the backend is only one process/.env reload away from changing).
+ */
+let _appConfigPromise = null;
+let _appConfigCache = null;
+
+export const getAppConfig = async () => {
+  if (!_appConfigPromise) {
+    _appConfigPromise = api
+      .get("/config")
+      .then((response) => {
+        _appConfigCache = response.data;
+        return _appConfigCache;
+      })
+      .catch((err) => {
+        _appConfigPromise = null;
+        throw err;
+      });
+  }
+  return _appConfigPromise;
+};
+
+/** Synchronous read of the last-fetched config, or null if GET /config hasn't resolved yet. */
+export const getCachedAppConfig = () => _appConfigCache;
+
+/** Browser upload into the department's intake folder (server storage mode only). */
+export const uploadIntakeFile = async (file) => {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await api.post("/files/upload", formData, {
+    headers: { "Content-Type": "multipart/form-data" },
+  });
   return response.data;
 };
 

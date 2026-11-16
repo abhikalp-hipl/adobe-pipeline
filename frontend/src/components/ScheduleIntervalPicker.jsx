@@ -21,7 +21,7 @@ export default function ScheduleIntervalPicker({ valueSeconds, onChangeSeconds, 
       <label className="block text-xs text-slate-500 mb-1" htmlFor={`${idPrefix}-interval`}>
         Automation interval
       </label>
-      <p className="text-xs text-slate-400 mb-2">How often the pipeline checks OneDrive (same presets as the dashboard).</p>
+      <p className="text-xs text-slate-400 mb-2">How often the pipeline checks the intake folder (same presets as the dashboard).</p>
       {!sched.isCustom ? (
         <div id={`${idPrefix}-interval`} className="flex flex-wrap items-center gap-2">
           <span className="text-xs text-slate-600">Every</span>

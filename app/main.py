@@ -30,7 +30,7 @@ from app.db.models import (
 )
 from app.core.config import ConfigError, settings as app_settings, validate_settings
 from app.services.auth.app_auth import hash_password
-from app.services.scheduler import Scheduler
+from app.services.scheduler import ALLOWED_INPUT_EXTENSIONS, Scheduler
 
 app = FastAPI(
     title="Document Processing Backend",
@@ -100,6 +100,18 @@ app.include_router(settings_router)
 @app.get("/health")
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/config")
+def get_public_config() -> dict[str, object]:
+    """Public, unauthenticated config the frontend needs before login: which
+    storage backend is active (so it knows whether to render the OneDrive
+    "Connect" UI at all) and the browser-upload limits. No secrets here."""
+    return {
+        "storage_backend": app_settings.STORAGE_BACKEND,
+        "max_upload_mb": app_settings.MAX_UPLOAD_MB,
+        "allowed_upload_extensions": sorted(ALLOWED_INPUT_EXTENSIONS),
+    }
 
 
 async def _ensure_user_token_columns() -> None:

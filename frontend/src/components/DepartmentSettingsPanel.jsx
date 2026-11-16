@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Mail, XCircle } from "lucide-react";
 import ScheduleIntervalPicker from "./ScheduleIntervalPicker";
 import { extractApiErrorMessage, getDepartmentMe, updateDepartmentMe } from "../services/api";
+import { useAppConfig } from "../utils/useAppConfig";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -56,6 +57,7 @@ function DistributionEmailsSection({ distributionEmails, emailInput, setEmailInp
 }
 
 export default function DepartmentSettingsPanel() {
+  const { isServerMode } = useAppConfig();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -145,7 +147,7 @@ export default function DepartmentSettingsPanel() {
           )}
           <DeptReadonlyField label="Department name" value={data.name} />
           <DeptReadonlyField
-            label="Department admin (Microsoft)"
+            label={`Department admin${isServerMode ? "" : " (Microsoft)"}`}
             value={data.admin_email || "— (set by super admin)"}
           />
           <ScheduleIntervalPicker

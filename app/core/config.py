@@ -62,6 +62,8 @@ class Settings:
     # How long an intake file's size and mtime must stay unchanged before the poller treats it
     # as fully written (server mode only; guards against grabbing a file mid-upload/mid-copy).
     INTAKE_STABLE_SECONDS: int = _int_from_env("INTAKE_STABLE_SECONDS", 10)
+    # Browser-upload size limit for the server-mode intake upload endpoint.
+    MAX_UPLOAD_MB: int = _int_from_env("MAX_UPLOAD_MB", 100)
     MS_CLIENT_ID: str = _str_from_env("MS_CLIENT_ID", "")
     MS_CLIENT_SECRET: str = _str_from_env("MS_CLIENT_SECRET", "")
     MS_TENANT_ID: str = _str_from_env("MS_TENANT_ID", "")
@@ -72,7 +74,7 @@ class Settings:
     MAX_PDF_SIZE_MB: int = _int_from_env("MAX_PDF_SIZE_MB", 100)
     JWT_SECRET: str = _str_from_env("JWT_SECRET", "")
     JWT_ALGORITHM: str = "HS256"
-    JWT_EXPIRE_MINUTES: int = _int_from_env("JWT_EXPIRE_MINUTES", 60 * 24)
+    JWT_EXPIRE_MINUTES: int = _int_from_env("JWT_EXPIRE_MINUTES", 480)
     SUPER_ADMIN_USERNAME: str = _str_from_env("SUPER_ADMIN_USERNAME", "admin")
     # No default: required the first time the database is created (see main.py bootstrap).
     SUPER_ADMIN_PASSWORD: str = _str_from_env("SUPER_ADMIN_PASSWORD", "")

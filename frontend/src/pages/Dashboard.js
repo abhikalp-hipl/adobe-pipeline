@@ -57,7 +57,10 @@ import {
   getDepartmentMicrosoftStatus,
   MICROSOFT_CONNECTION_LOST_EVENT,
   API_BASE,
+  uploadIntakeFile,
+  getCachedAppConfig,
 } from "../services/api";
+import { useAppConfig } from "../utils/useAppConfig";
 
 const FOLDERS = [
   { key: "intake", label: "Intake" },
@@ -113,13 +116,16 @@ const scopedCacheKey = (baseKey) => dashboardScopedCacheKey(baseKey);
 
 function fileFetchErrorMessage(err) {
   const status = err?.response?.status;
+  const isServerMode = getCachedAppConfig()?.storage_backend === "server";
   if (status === 401) {
     return extractApiErrorMessage(
       err,
-      "Microsoft OneDrive is not connected for this department. Ask your administrator to connect Microsoft in the Admin panel, then refresh."
+      isServerMode
+        ? "Your session has expired. Please log in again."
+        : "Microsoft OneDrive is not connected for this department. Ask your administrator to connect Microsoft in the Admin panel, then refresh."
     );
   }
-  return extractApiErrorMessage(err, "Failed to fetch files from OneDrive.");
+  return extractApiErrorMessage(err, isServerMode ? "Failed to fetch files." : "Failed to fetch files from OneDrive.");
 }
 
 function readSessionCache(key, maxAgeMs, fallback) {
@@ -347,6 +353,7 @@ function fileTypeIcon(file) {
 }
 
 function Dashboard({ initialActivePage = "dashboard" }) {
+  const { isServerMode } = useAppConfig();
   const jwtPayload = useMemo(() => parseJwtPayload(getAppJwt()), []);
   const [activePage, setActivePage] = useState(initialActivePage);
   const [selectedFolder, setSelectedFolder] = useState("intake");
@@ -1189,6 +1196,16 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     }
   };
 
+  const handleUploadFile = async (file) => {
+    setError("");
+    try {
+      await uploadIntakeFile(file);
+    } catch (requestError) {
+      setError(extractApiErrorMessage(requestError, "Upload failed."));
+      throw requestError;
+    }
+  };
+
   const handleScheduleSave = async () => {
     if (isSaveDisabled) {
       return;
@@ -1697,6 +1714,8 @@ function Dashboard({ initialActivePage = "dashboard" }) {
           showProfileMenu={showProfileMenu}
           setShowProfileMenu={setShowProfileMenu}
           onLogout={handleLogout}
+          isServerMode={isServerMode}
+          onUploadFile={handleUploadFile}
         />
 
         <div className="px-6 pb-6 pt-4">
