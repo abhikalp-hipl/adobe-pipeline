@@ -142,6 +142,199 @@ npm run dev
 
 ## Production / server deployment
 
+Linux, systemd and nginx. No Docker/container setup is covered here.
+
+### Backend: systemd service
+
+Create a dedicated, non-login service user and a project directory it owns:
+
+```bash
+useradd --system --no-create-home --shell /usr/sbin/nologin pdftool
+mkdir -p /opt/pdf-tool /var/lib/pdf-tool/storage /var/lib/pdf-tool/db
+chown -R pdftool:pdftool /opt/pdf-tool /var/lib/pdf-tool
+```
+
+Clone the repo into `/opt/pdf-tool`, create a venv, `pip install -r
+requirements.txt`, and write `.env` (mode `600`, owned by `pdftool`) with the
+production values from [Environment Variables](#environment-variables) —
+`STORAGE_ROOT=/var/lib/pdf-tool/storage` and `DATABASE_URL` (or just the
+working directory) under `/var/lib/pdf-tool/db` if you want the database off
+the code directory.
+
+`/etc/systemd/system/pdf-tool.service`:
+
+```ini
+[Unit]
+Description=Adobe PDF Processing backend
+After=network.target
+
+[Service]
+Type=simple
+User=pdftool
+Group=pdftool
+WorkingDirectory=/opt/pdf-tool
+EnvironmentFile=/opt/pdf-tool/.env
+ExecStart=/opt/pdf-tool/env/bin/uvicorn app.main:app \
+    --host 127.0.0.1 --port 8000 \
+    --proxy-headers --forwarded-allow-ips=127.0.0.1 \
+    --no-access-log
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/pdf-tool /var/lib/pdf-tool/storage /var/lib/pdf-tool/db
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Notes:
+
+- **`EnvironmentFile=`** points at an absolute path, same spirit as the
+  app's own `ENV_FILE` (see [Environment Variables](#environment-variables)):
+  neither should depend on whatever directory systemd happens to run from.
+  Values systemd loads this way are already in the process environment
+  before Python starts, so `python-dotenv`'s own `.env` load (which never
+  overrides an existing environment variable) just confirms them.
+- **Single worker, no `--workers N`.** The scheduler that polls
+  intake/OneDrive and runs the pipeline lives in-process and keeps its state
+  in memory (which department is currently running, SSE subscribers, the
+  per-department interval clock). A second worker process would be a second,
+  independent scheduler with no knowledge of the first, so every department
+  would be polled and processed twice, outputs would race each other, and
+  SSE clients connected to one worker would never see events published by
+  the other. Horizontal scaling would need the scheduler pulled out into its
+  own process with a shared store (e.g. Redis-backed locks/pub-sub) — not
+  something to reach for without a real need.
+- **`--proxy-headers --forwarded-allow-ips=127.0.0.1`** is required for the
+  login rate limiter (and anything else keyed on client IP) to see real
+  visitor IPs instead of nginx's — see
+  [Reverse proxy and client IPs](#reverse-proxy-and-client-ips).
+- **`--no-access-log`** turns off uvicorn's own access log, which (unlike
+  nginx's, configured below) logs the full request line including the query
+  string — and the SSE endpoint's JWT travels as `?token=...`. nginx's access
+  log is the one that should record requests here.
+- **`ReadWritePaths`** must list every directory the process writes to:
+  the project directory (for the SQLite file, if it lives there) and
+  `STORAGE_ROOT` and the database directory if you moved them out from under
+  `/opt/pdf-tool`. `ProtectSystem=strict` makes everything else on the
+  filesystem read-only to this service, including `/opt/pdf-tool` itself
+  unless listed.
+- Enable and start it with `systemctl enable --now pdf-tool`, and check
+  `journalctl -u pdf-tool -f` for the startup log (including any
+  `validate_settings()` failure).
+
+### nginx
+
+```nginx
+# Logs the path only, never the query string — the SSE endpoint's JWT is a
+# query parameter (see the systemd --no-access-log note above).
+log_format pdftool '$remote_addr - [$time_local] "$request_method $uri $server_protocol" '
+                    '$status $body_bytes_sent "$http_referer" "$http_user_agent"';
+
+server {
+    listen 80;
+    server_name pdf-tool.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name pdf-tool.example.com;
+
+    ssl_certificate     /etc/ssl/pdf-tool/fullchain.pem;
+    ssl_certificate_key /etc/ssl/pdf-tool/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+    access_log /var/log/nginx/pdf-tool.access.log pdftool;
+
+    # MAX_UPLOAD_MB (see Environment Variables) plus ~10% margin for multipart
+    # overhead. Keep this in sync with MAX_UPLOAD_MB — nginx enforces whichever
+    # limit is smaller, so a mismatch here just produces a confusing 413.
+    client_max_body_size 110m;
+
+    root /var/www/pdf-tool/dist;
+    location / {
+        try_files $uri /index.html;
+    }
+
+    # SSE: buffering off (or events arrive in bursts, not live) and a long
+    # read timeout (the connection is meant to stay open).
+    location /scheduler/events {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+
+    # Every other API path. Check GET /docs (with ENABLE_DOCS=true) against
+    # this list if you add routes later.
+    location ~ ^/(auth|admin|departments|files|file-content|file-preview-pdf|runs|scheduler|accessibility|settings|email-group|health|config|docs|openapi\.json) {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Generous enough for a large upload/download; MAX_UPLOAD_MB caps the body
+        # size separately above.
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+}
+```
+
+`nginx -t && systemctl reload nginx` after any change.
+
+### Frontend: build and serve
+
+```bash
+cd frontend
+npm ci
+VITE_API_BASE=https://pdf-tool.example.com npm run build
+cp -r dist/* /var/www/pdf-tool/dist/
+```
+
+`VITE_API_BASE` (documented in [`frontend/.env.example`](frontend/.env.example))
+is read only at build time — Vite inlines it into the built JS, so changing
+it on the server afterwards does nothing. Rebuild and re-copy `dist`
+whenever it changes. With nginx serving `dist` and proxying the API paths on
+the same hostname (as above), the frontend and API share one origin, so
+`CORS_ORIGINS` can stay empty.
+
+### Backups and disk space
+
+- **Database**: back up the SQLite file regularly — it's safe to do this
+  while the app is running:
+  ```bash
+  sqlite3 /var/lib/pdf-tool/db/documents.db ".backup /backups/documents-$(date +%F).db"
+  ```
+  Keep a rolling window of backups and copy them off-host.
+- **`STORAGE_ROOT`** (server mode only): back up the whole tree — it holds
+  every department's intake, processed, and output files. An `rsync` or
+  `tar` job on the same schedule as the database backup keeps the two
+  reasonably consistent for a restore.
+- **Disk space**: each processed file produces roughly two to three output
+  files (tagged PDF, accessibility report JSON, and an xlsx report)
+  alongside the original, so budget storage accordingly and monitor free
+  space on whatever volume holds `STORAGE_ROOT` and the database (host-level
+  monitoring, or a simple cron check against `df`).
+- **Log rotation**: nginx's logs rotate via the distribution's own
+  `logrotate` config already (check `/etc/logrotate.d/nginx`). The backend's
+  logs go to the systemd journal — control their retention with
+  `SystemMaxUse=`/`MaxRetentionSec=` in `/etc/systemd/journald.conf`, or add
+  a `logrotate` entry if you redirect stdout/stderr to a file instead.
+
 ### Reverse proxy and client IPs
 
 The login rate limiter (`POST /auth/login`) and anything else that keys on the
@@ -305,3 +498,31 @@ To wire this up:
 - A wrong-password login attempt does *not* trigger that redirect — the
   login form just shows an error.
 - "Log out" from the profile menu works in both modes.
+- Open the browser's Network tab, connect to `/scheduler/events` (SSE), and
+  confirm the request URL still carries the JWT as `?token=...` — this is a
+  known, not-yet-fixed issue: that token reaches any access log that records
+  full request lines. The systemd unit's `--no-access-log` and nginx's
+  `$uri`-only `log_format` (see [nginx](#nginx)) exist specifically to keep
+  it out of *this* deployment's own logs, but the token itself is still
+  exposed in the URL to anything else that can see the request (browser
+  history, any other proxy in the path, etc.).
+
+#### Passwords, email headers, and error detail
+
+- Try creating or changing a department password under 10 characters →
+  rejected. Leaving the password field blank on an edit → the existing
+  password is kept, with no length error (it's not re-validated).
+- Set `SMTP_TLS_INSECURE=true` and start the backend → a prominent, hard-to-miss
+  warning appears in the startup log (`journalctl -u pdf-tool`), not just a
+  single `WARNING` line buried among normal startup output.
+- Create (or rename, if your SMTP/email flow allows it) a department with a
+  name containing a newline or carriage return — if your tooling allows
+  entering one, otherwise edit the row directly in the database for this one
+  test. Trigger a pipeline email for it and confirm the email has no extra
+  headers and arrives as a normal single-recipient message (no injected
+  `Bcc` or similar) rather than erroring or misbehaving.
+- Force a pipeline failure whose root cause isn't a recognized Adobe error
+  code (e.g. delete the intake file out from under the scheduler mid-run) →
+  the run's `error` field returned by `GET /runs/{id}/files` is a generic
+  message with no filesystem path in it, while the backend log
+  (`Pipeline failure details: ...`) has the full detail including the path.
