@@ -2606,7 +2606,16 @@ function DashboardWithMicrosoftGate(props) {
       setMicrosoftStatus(status);
       setStatusError(false);
       return status;
-    } catch {
+    } catch (err) {
+      // No response at all (backend down/unreachable) is not the same as the
+      // backend telling us Microsoft isn't connected — don't show the OneDrive
+      // reconnect prompt for a server-is-down error, especially in server
+      // storage mode where Microsoft isn't involved at all.
+      if (!err?.response) {
+        setStatusError(true);
+        setMicrosoftStatus({ connected: false, connected_email: null, reason: "unreachable" });
+        return null;
+      }
       setStatusError(true);
       setMicrosoftStatus({ connected: false, connected_email: null, reason: "expired" });
       return null;
@@ -2653,6 +2662,29 @@ function DashboardWithMicrosoftGate(props) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950">
         <div className="text-slate-300 text-sm">Loading…</div>
+      </div>
+    );
+  }
+
+  if (!microsoftStatus.connected && microsoftStatus.reason === "unreachable") {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-950 px-4">
+        <div className="w-full max-w-md rounded-2xl bg-white shadow-xl border border-slate-200 p-8 text-center">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-amber-50 text-amber-700 border border-amber-100">
+            <AlertTriangle size={24} aria-hidden />
+          </div>
+          <h1 className="text-lg font-semibold text-slate-900">Can't reach the server</h1>
+          <p className="mt-2 text-sm text-slate-600">
+            The dashboard couldn't connect to the backend. Check that the server is running, then try again.
+          </p>
+          <button
+            type="button"
+            onClick={loadStatus}
+            className="mt-5 inline-flex items-center justify-center gap-2 w-full py-2.5 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700"
+          >
+            Retry
+          </button>
+        </div>
       </div>
     );
   }
