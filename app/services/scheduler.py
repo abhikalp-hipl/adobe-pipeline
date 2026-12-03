@@ -177,8 +177,6 @@ class Scheduler:
         self._dept_running: set[str] = set()
         self._dept_status: dict[str, dict[str, object]] = {}
         self._ensured_dept_folders: set[str] = set()
-        # Server-mode intake stability tracking: department_id -> {file_id: {size, mtime, first_seen_at}}.
-        self._intake_watch: dict[str, dict[str, dict[str, object]]] = {}
         self._events = _EventBroker()
         self._current_run_ids: dict[str, str] = {}
 
@@ -1289,30 +1287,19 @@ class Scheduler:
         }
 
     def _stable_server_candidates(self, department_id: str, items: list[dict]) -> list[dict]:
-        """Only return items whose size and mtime have been unchanged for
-        INTAKE_STABLE_SECONDS. Tracks each file by its storage id with an
-        in-memory (size, mtime, first_seen_at) record and resets the timer
-        if the file changes again. Ignores *.part/*.tmp/dotfiles are already
-        filtered out by _is_processible_filename before this is called."""
-        now = time.monotonic()
-        watch = self._intake_watch.setdefault(department_id, {})
-        seen_ids: set[str] = set()
+        """Only return items whose mtime is at least INTAKE_STABLE_SECONDS old, so a
+        file mid-upload (browser) or mid-copy (SFTP) is never grabbed. Based on the
+        file's actual mtime rather than how long this process has been watching it,
+        so a file already old enough is picked up on the very first poll too —
+        including a manual Run Now right after upload, not just after two scheduler
+        cycles have observed it unchanged. Ignores *.part/*.tmp/dotfiles, which are
+        already filtered out by _is_processible_filename before this is called."""
+        wall_now = time.time()
         stable: list[dict] = []
         for item in items:
-            file_id = item["id"]
-            seen_ids.add(file_id)
-            size = int(item.get("size_bytes") or 0)
             mtime = int(item.get("mtime_epoch") or 0)
-            record = watch.get(file_id)
-            if record is None or record["size"] != size or record["mtime"] != mtime:
-                watch[file_id] = {"size": size, "mtime": mtime, "first_seen_at": now}
-                continue
-            if now - float(record["first_seen_at"]) >= settings.INTAKE_STABLE_SECONDS:
+            if wall_now - mtime >= settings.INTAKE_STABLE_SECONDS:
                 stable.append(item)
-        # Drop watch entries for files no longer listed, so memory doesn't grow unbounded.
-        for stale_id in list(watch.keys()):
-            if stale_id not in seen_ids:
-                watch.pop(stale_id, None)
         return stable
 
     @staticmethod
