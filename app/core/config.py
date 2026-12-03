@@ -2,6 +2,7 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -89,6 +90,10 @@ class Settings:
     COOKIE_SECURE: bool = _bool_from_env("COOKIE_SECURE", True)
     # Root log level: DEBUG, INFO, WARNING, ERROR, CRITICAL.
     LOG_LEVEL: str = _str_from_env("LOG_LEVEL", "INFO").upper()
+    # IANA timezone name used for the daily end-of-day report's eod_time comparison
+    # and last-sent-date tracking (e.g. "America/New_York"). Does not affect the
+    # interval-based scheduler or any other timestamp stored in the database.
+    APP_TIMEZONE: str = _str_from_env("APP_TIMEZONE", "Asia/Kolkata")
 
     @property
     def STORAGE_PROVIDER(self) -> str:
@@ -120,6 +125,14 @@ def validate_settings() -> None:
 
     if settings.LOG_LEVEL not in _VALID_LOG_LEVELS:
         problems.append(f"LOG_LEVEL must be one of {sorted(_VALID_LOG_LEVELS)}, got: {settings.LOG_LEVEL!r}")
+
+    try:
+        ZoneInfo(settings.APP_TIMEZONE)
+    except (ZoneInfoNotFoundError, ValueError):
+        problems.append(
+            f"APP_TIMEZONE is not a valid IANA timezone name: {settings.APP_TIMEZONE!r} "
+            "(e.g. 'America/New_York', 'Asia/Kolkata')."
+        )
 
     if settings.JWT_SECRET == _INSECURE_JWT_SECRET or len(settings.JWT_SECRET) < _MIN_JWT_SECRET_LENGTH:
         problems.append(

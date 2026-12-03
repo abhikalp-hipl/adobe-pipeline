@@ -148,6 +148,7 @@ full `STORAGE_ROOT`/SFTP setup):
 | `PROCESSING_DELAY_SECONDS` | Delay between files (default `5`) | Optional |
 | `MAX_PDF_SIZE_MB` | Max PDF size in MB (default `100`) | Optional |
 | `LOG_LEVEL` | Root log level, e.g. `INFO`, `WARNING`, `DEBUG` (default `INFO`) | Optional |
+| `APP_TIMEZONE` | IANA timezone name (e.g. `America/New_York`) used for the daily end-of-day report's `eod_time` comparison and last-sent-date tracking (default `Asia/Kolkata`) | Optional |
 | `ENV_FILE` | Absolute path to the `.env` file, if not the project root | Optional |
 
 ### Frontend (`frontend/.env`)

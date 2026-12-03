@@ -16,6 +16,7 @@ from openpyxl import Workbook
 
 from datetime import date, datetime, UTC
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 from app.core.config import settings
 from app.db.database import SessionLocal
@@ -1623,7 +1624,7 @@ class Scheduler:
                 if not settings_row.enabled:
                     return
 
-                now = datetime.now()
+                now = datetime.now(ZoneInfo(settings.APP_TIMEZONE))
                 current_hhmm = now.strftime("%H:%M")
                 if current_hhmm != settings_row.eod_time:
                     return
