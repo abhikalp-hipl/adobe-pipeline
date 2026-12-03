@@ -20,6 +20,7 @@ import EmailModal from "../components/EmailModal";
 import DepartmentSettingsPanel from "../components/DepartmentSettingsPanel";
 import MicrosoftReconnectGate from "../components/MicrosoftReconnectGate";
 import Modal from "../components/Modal";
+import UploadResultModal from "../components/UploadResultModal";
 import Navbar from "../components/Navbar";
 import Sidebar from "../components/Sidebar";
 import SuccessToast from "../components/SuccessToast";
@@ -389,6 +390,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   });
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [success, setSuccess] = useState(null);
+  const [uploadResult, setUploadResult] = useState(null);
   const [emails, setEmails] = useState([]);
   const [emailInput, setEmailInput] = useState("");
   const [isSavingEmail, setIsSavingEmail] = useState(false);
@@ -1197,12 +1199,19 @@ function Dashboard({ initialActivePage = "dashboard" }) {
   };
 
   const handleUploadFile = async (file) => {
-    setError("");
     try {
       await uploadIntakeFile(file);
+      setUploadResult({ ok: true, message: "File uploaded successfully.", filename: file.name });
     } catch (requestError) {
-      setError(extractApiErrorMessage(requestError, "Upload failed."));
-      throw requestError;
+      // Shown in a centered popup regardless of what's in the current folder view —
+      // this dashboard's other error banner only renders when that view is empty, so
+      // it isn't a reliable place for an upload rejection (bad type, bad magic bytes,
+      // too large, ...).
+      setUploadResult({
+        ok: false,
+        message: extractApiErrorMessage(requestError, "Upload failed."),
+        filename: file.name,
+      });
     }
   };
 
@@ -2575,6 +2584,7 @@ function Dashboard({ initialActivePage = "dashboard" }) {
       />
 
       {success && <SuccessToast success={success} onDismiss={() => setSuccess(null)} />}
+      <UploadResultModal result={uploadResult} onClose={() => setUploadResult(null)} />
       {emailToast && (
         <div className="fixed bottom-5 right-5 bg-green-500 text-white px-4 py-3 rounded-lg shadow-lg z-50 text-sm">
           {emailToast}

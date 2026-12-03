@@ -26,6 +26,9 @@ export default function Navbar({
     if (!file || typeof onUploadFile !== "function") return;
     setUploading(true);
     try {
+      // onUploadFile (Dashboard's handleUploadFile) never throws — it records the
+      // result itself and shows it in a centered popup, regardless of what's in the
+      // current file list.
       await onUploadFile(file);
     } finally {
       setUploading(false);
