@@ -1198,21 +1198,43 @@ function Dashboard({ initialActivePage = "dashboard" }) {
     }
   };
 
-  const handleUploadFile = async (file) => {
-    try {
-      await uploadIntakeFile(file);
-      setUploadResult({ ok: true, message: "File uploaded successfully.", filename: file.name });
-    } catch (requestError) {
-      // Shown in a centered popup regardless of what's in the current folder view —
-      // this dashboard's other error banner only renders when that view is empty, so
-      // it isn't a reliable place for an upload rejection (bad type, bad magic bytes,
-      // too large, ...).
-      setUploadResult({
-        ok: false,
-        message: extractApiErrorMessage(requestError, "Upload failed."),
-        filename: file.name,
-      });
+  const handleUploadFile = async (files) => {
+    const fileList = Array.isArray(files) ? files : [files];
+    if (fileList.length === 1) {
+      const file = fileList[0];
+      try {
+        await uploadIntakeFile(file);
+        setUploadResult({ ok: true, message: "File uploaded successfully.", filename: file.name });
+      } catch (requestError) {
+        // Shown in a centered popup regardless of what's in the current folder view —
+        // this dashboard's other error banner only renders when that view is empty, so
+        // it isn't a reliable place for an upload rejection (bad type, bad magic bytes,
+        // too large, ...).
+        setUploadResult({
+          ok: false,
+          message: extractApiErrorMessage(requestError, "Upload failed."),
+          filename: file.name,
+        });
+      }
+      return;
     }
+
+    // Multiple files: upload one at a time (one request per file, like a single
+    // upload) and show a combined per-file result in the same popup.
+    const results = [];
+    for (const file of fileList) {
+      try {
+        await uploadIntakeFile(file);
+        results.push({ ok: true, filename: file.name, message: "Uploaded successfully." });
+      } catch (requestError) {
+        results.push({
+          ok: false,
+          filename: file.name,
+          message: extractApiErrorMessage(requestError, "Upload failed."),
+        });
+      }
+    }
+    setUploadResult({ results });
   };
 
   const handleScheduleSave = async () => {

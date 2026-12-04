@@ -21,15 +21,15 @@ export default function Navbar({
   const [uploading, setUploading] = useState(false);
 
   const handleFileChosen = async (e) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files || []);
     e.target.value = "";
-    if (!file || typeof onUploadFile !== "function") return;
+    if (!files.length || typeof onUploadFile !== "function") return;
     setUploading(true);
     try {
       // onUploadFile (Dashboard's handleUploadFile) never throws — it records the
       // result itself and shows it in a centered popup, regardless of what's in the
       // current file list.
-      await onUploadFile(file);
+      await onUploadFile(files);
     } finally {
       setUploading(false);
     }
@@ -63,6 +63,7 @@ export default function Navbar({
                     ref={fileInputRef}
                     type="file"
                     accept=".pdf,.doc,.docx"
+                    multiple
                     className="hidden"
                     onChange={handleFileChosen}
                   />
@@ -71,7 +72,7 @@ export default function Navbar({
                     onClick={() => fileInputRef.current?.click()}
                     disabled={uploading}
                     className="btn-secondary flex items-center gap-2 disabled:opacity-60"
-                    title="Upload a file to the intake folder"
+                    title="Upload files to the intake folder"
                   >
                     <Upload size={16} aria-hidden />
                     <span className="hidden sm:inline">{uploading ? "Uploading…" : "Upload"}</span>
